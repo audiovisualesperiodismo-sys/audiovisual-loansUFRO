@@ -19,7 +19,10 @@ const CONFIG = {
 };
 
 let firestoreDb = null;
+let firebaseAuth = null;
 let firestoreUnsubscribers = [];
+let firestoreAdminUnsubscribers = [];
+let firebaseAuthListenerRegistered = false;
 
 // Base de Datos en Memoria para el MODO DEMO (Columnas reales de la UFRO)
 const DEMO_DATABASE = {
@@ -104,7 +107,10 @@ const dom = {
     loanDateIn: document.getElementById('loan-date-in'),
     loanSubject: document.getElementById('loan-subject'),
     adminLoginForm: document.getElementById('admin-login-form'),
+    adminEmail: document.getElementById('admin-email'),
+    adminEmailHelper: document.getElementById('admin-email-helper'),
     adminPassword: document.getElementById('admin-password'),
+    btnAdminLoginSubmit: document.getElementById('btn-admin-login-submit'),
     adminLoginContainer: document.getElementById('admin-login-container'),
     adminDashboardContainer: document.getElementById('admin-dashboard-container'),
     adminSubnavButtons: document.querySelectorAll('.admin-subnav-btn'),
@@ -188,12 +194,20 @@ const dom = {
     btnSyncInventoryStock: document.getElementById('btn-sync-inventory-stock'),
     btnExportExcel: document.getElementById('btn-export-excel'),
     btnManualBackupSheet: document.getElementById('btn-manual-backup-sheet'),
+    btnReorderSheetLoans: document.getElementById('btn-reorder-sheet-loans'),
+    btnReorderSheet: document.getElementById('btn-reorder-sheet'),
     firebaseStatusBadge: document.getElementById('firebase-status-badge'),
     selectBackendMode: document.getElementById('select-backend-mode'),
     firebaseConfigInput: document.getElementById('firebase-config-input'),
     btnSaveFirebaseConfig: document.getElementById('btn-save-firebase-config'),
     btnTestFirebase: document.getElementById('btn-test-firebase'),
     btnSeedFirebase: document.getElementById('btn-seed-firebase'),
+    firebaseAuthStatusText: document.getElementById('firebase-auth-status-text'),
+    firebaseInlineSignin: document.getElementById('firebase-inline-signin'),
+    firebaseSettingsEmail: document.getElementById('firebase-settings-email'),
+    firebaseSettingsPassword: document.getElementById('firebase-settings-password'),
+    btnFirebaseInlineSignin: document.getElementById('btn-firebase-inline-signin'),
+    btnFirebaseSignout: document.getElementById('btn-firebase-signout'),
     displayLastBackupTime: document.getElementById('display-last-backup-time'),
     btnTriggerBackupNow: document.getElementById('btn-trigger-backup-now'),
     toastContainer: document.getElementById('toast-container'),
@@ -827,6 +841,11 @@ function saveCurrentStateToOfflineCache() {
 
 function auditAndHealLocalInventory() {
     if (!appState.inventory || !appState.loans) return;
+    // En modo Firebase público (estudiante sin sesión admin), appState.loans no se carga por privacidad;
+    // evitar restaurar stock disponible basándose en una lista vacía de préstamos.
+    if (CONFIG.backendMode === 'firebase' && !CONFIG.demoMode && !isFirebaseAdminAuthenticated() && appState.loans.length === 0) {
+        return;
+    }
     
     appState.inventory.forEach(inv => {
         if (!inv || !inv.name) return;
@@ -1097,9 +1116,9 @@ async function loadData(forceRefresh = false, isUserInitiated = false) {
                 
                 saveCurrentStateToOfflineCache();
                 
-                // Si Firebase está configurado y aún no se ha sincronizado la Bóveda completa de noviembre (o es refresco forzado),
-                // sincronizar en segundo plano hacia Firestore para actualizar la nube con la fecha real (11/11/2026).
-                if (CONFIG.firebaseConfig && CONFIG.firebaseConfig.projectId && (!isAlreadyMigrated || forceRefresh)) {
+                // Si Firebase está configurado, el administrador está autenticado y aún no se ha sincronizado la Bóveda,
+                // sincronizar en segundo plano hacia Firestore.
+                if (CONFIG.firebaseConfig && CONFIG.firebaseConfig.projectId && isFirebaseAdminAuthenticated() && (!isAlreadyMigrated || forceRefresh)) {
                     console.log("Sincronizando Bóveda de Google Sheets hacia Firebase Firestore en segundo plano...");
                     setTimeout(() => {
                         seedCurrentDataToFirebase(true);
@@ -1281,6 +1300,154 @@ function parseFirebaseConfigInput(rawText) {
     }
 }
 
+function isFirebaseAdminAuthenticated() {
+    return !!(firebaseAuth && firebaseAuth.currentUser);
+}
+
+function formatFirebaseAuthError(err) {
+    const code = err && err.code ? err.code : '';
+    switch (code) {
+        case 'auth/invalid-email':
+            return 'El formato del correo electrónico no es válido.';
+        case 'auth/user-disabled':
+            return 'Esta cuenta de administrador ha sido deshabilitada.';
+        case 'auth/user-not-found':
+        case 'auth/wrong-password':
+        case 'auth/invalid-credential':
+        case 'auth/invalid-login-credentials':
+            return 'Correo o contraseña incorrectos en Firebase Auth.';
+        case 'auth/too-many-requests':
+            return 'Demasiados intentos fallidos. Espera unos minutos e intenta nuevamente.';
+        case 'auth/network-request-failed':
+            return 'Error de conexión con Firebase Auth. Revisa tu internet.';
+        case 'auth/operation-not-allowed':
+            return 'El acceso con Correo/Contraseña no está activado en tu consola de Firebase (Authentication → Sign-in method).';
+        default:
+            return (err && err.message) ? err.message : 'Error al iniciar sesión en Firebase.';
+    }
+}
+
+function updateFirebaseAuthUI(user) {
+    if (dom.firebaseAuthStatusText) {
+        if (user) {
+            dom.firebaseAuthStatusText.innerHTML = `Sesión activa como <strong style="color:#059669;">${user.email || 'Administrador'}</strong>. Permisos completos de lectura y escritura habilitados.`;
+        } else if (CONFIG.firebaseConfig && CONFIG.firebaseConfig.projectId) {
+            dom.firebaseAuthStatusText.textContent = 'Sin sesión iniciada en Firebase Auth. Inicia sesión abajo para habilitar lectura y escritura con reglas permanentes.';
+        } else {
+            dom.firebaseAuthStatusText.textContent = 'Configura tu objeto firebaseConfig primero para activar Firebase Auth.';
+        }
+    }
+    if (dom.firebaseInlineSignin) {
+        dom.firebaseInlineSignin.classList.toggle('hidden', !!user);
+    }
+    if (dom.btnFirebaseSignout) {
+        dom.btnFirebaseSignout.classList.toggle('hidden', !user);
+    }
+    const savedEmail = localStorage.getItem('audiolend_admin_email') || '';
+    if (dom.adminEmail && !dom.adminEmail.value && savedEmail) {
+        dom.adminEmail.value = savedEmail;
+    }
+    if (dom.firebaseSettingsEmail && !dom.firebaseSettingsEmail.value && savedEmail) {
+        dom.firebaseSettingsEmail.value = savedEmail;
+    }
+}
+
+function detachAdminFirestoreListeners() {
+    firestoreAdminUnsubscribers.forEach(fn => { try { fn(); } catch(e){} });
+    firestoreAdminUnsubscribers = [];
+}
+
+function attachAdminFirestoreListeners() {
+    if (!firestoreDb || CONFIG.backendMode !== 'firebase' || !isFirebaseAdminAuthenticated()) {
+        return;
+    }
+    detachAdminFirestoreListeners();
+
+    // Escuchador Admin 1: Préstamos en Tiempo Real
+    const unsubLoans = firestoreDb.collection('loans').onSnapshot(snap => {
+        if (CONFIG.backendMode !== 'firebase') return;
+        if (snap.empty) {
+            if (appState.loans && appState.loans.length > 0 && isFirebaseAdminAuthenticated()) {
+                console.log("Préstamos Firestore vacío; conservando historial de Sheets y sembrando en Firestore...");
+                seedCurrentDataToFirebase(true);
+            }
+            return;
+        }
+        const loans = [];
+        snap.forEach(doc => {
+            loans.push({ docId: doc.id, ...doc.data() });
+        });
+
+        if (appState.loans && appState.loans.length > loans.length && appState.loans.length > 5 && isFirebaseAdminAuthenticated()) {
+            console.warn(`Firestore está desactualizado (${loans.length} préstamos en Firestore vs ${appState.loans.length} en Google Sheets). Conservando datos de Sheets y sincronizando nube...`);
+            seedCurrentDataToFirebase(true);
+            return;
+        }
+
+        if (loans.length > 0 || appState.loans.length === 0) {
+            appState.loans = loans;
+            auditAndHealLocalInventory();
+            saveCurrentStateToOfflineCache();
+            renderLoansModule();
+            if (appState.isAdminLoggedIn) {
+                updateAdminDashboard();
+                renderAdminLoans(appState.activeAdminLoanFilter);
+            }
+        }
+    }, err => {
+        console.warn("Aviso escuchador préstamos Firestore:", err);
+    });
+    firestoreAdminUnsubscribers.push(unsubLoans);
+
+    // Escuchador Admin 2: Alumnos en Tiempo Real
+    const unsubStudents = firestoreDb.collection('students').onSnapshot(snap => {
+        if (CONFIG.backendMode !== 'firebase') return;
+        if (snap.empty && appState.students.length > 0) {
+            console.log("Padrón de alumnos Firestore vacío; conservando alumnos locales.");
+            return;
+        }
+        const students = [];
+        snap.forEach(doc => {
+            students.push({ ...doc.data() });
+        });
+        if (students.length > 0) {
+            if (appState.students && appState.students.length > students.length && appState.students.length > 5) {
+                console.warn(`Firestore tiene menos alumnos (${students.length}) que Bóveda local (${appState.students.length}). Conservando Bóveda.`);
+                return;
+            }
+            appState.students = students;
+            saveCurrentStateToOfflineCache();
+            if (appState.isAdminLoggedIn) {
+                renderAdminStudentsList();
+            }
+        }
+    }, err => {
+        console.warn("Aviso escuchador alumnos Firestore:", err);
+    });
+    firestoreAdminUnsubscribers.push(unsubStudents);
+}
+
+async function signInFirebaseAdmin(email, password) {
+    if (typeof firebase === 'undefined' || !firebase.auth) {
+        throw new Error('SDK de Firebase Auth no está disponible.');
+    }
+    if (!CONFIG.firebaseConfig || !CONFIG.firebaseConfig.projectId) {
+        throw new Error('Primero configura tu objeto firebaseConfig en Ajustes.');
+    }
+    if (!firebase.apps.length) {
+        firebase.initializeApp(CONFIG.firebaseConfig);
+    }
+    firebaseAuth = firebase.auth();
+    const credential = await firebaseAuth.signInWithEmailAndPassword(email.trim(), password);
+    localStorage.setItem('audiolend_admin_email', email.trim());
+    updateFirebaseAuthUI(credential.user);
+    if (CONFIG.backendMode === 'firebase') {
+        if (!firestoreDb) initFirebaseService();
+        attachAdminFirestoreListeners();
+    }
+    return credential.user;
+}
+
 function initFirebaseService() {
     if (typeof firebase === 'undefined') {
         console.warn("SDK de Firebase no cargado aún en el navegador.");
@@ -1290,6 +1457,7 @@ function initFirebaseService() {
 
     if (!CONFIG.firebaseConfig || !CONFIG.firebaseConfig.projectId) {
         updateFirebaseBadge('offline', 'No configurado');
+        updateFirebaseAuthUI(null);
         return false;
     }
 
@@ -1307,6 +1475,26 @@ function initFirebaseService() {
         }
         
         firestoreDb = firebase.firestore();
+        if (typeof firebase.auth === 'function') {
+            firebaseAuth = firebase.auth();
+            if (!firebaseAuthListenerRegistered) {
+                firebaseAuthListenerRegistered = true;
+                firebaseAuth.onAuthStateChanged(user => {
+                    updateFirebaseAuthUI(user);
+                    if (user) {
+                        if (CONFIG.backendMode === 'firebase') {
+                            attachAdminFirestoreListeners();
+                        }
+                        if (!appState.isAdminLoggedIn && typeof window.enterAdminDashboard === 'function') {
+                            window.enterAdminDashboard(true);
+                        }
+                    } else {
+                        detachAdminFirestoreListeners();
+                    }
+                });
+            }
+            updateFirebaseAuthUI(firebaseAuth.currentUser);
+        }
         
         // Activar persistencia offline de Firestore
         try {
@@ -1322,13 +1510,14 @@ function initFirebaseService() {
         // Limpiar escuchadores previos
         firestoreUnsubscribers.forEach(fn => { try { fn(); } catch(e){} });
         firestoreUnsubscribers = [];
+        detachAdminFirestoreListeners();
 
-        // 1. Escuchar Inventario en Tiempo Real
+        // 1. Escuchar Inventario en Tiempo Real (Público: visible para catálogo de alumnos y admin)
         const unsubInv = firestoreDb.collection('inventory').onSnapshot(snap => {
             if (CONFIG.backendMode !== 'firebase') return;
             if (snap.empty) {
-                console.log("Inventario Firestore vacío. Sembrando automáticamente desde datos locales...");
-                if (appState.inventory && appState.inventory.length > 0) {
+                if (appState.inventory && appState.inventory.length > 0 && isFirebaseAdminAuthenticated()) {
+                    console.log("Inventario Firestore vacío. Sembrando automáticamente desde datos locales...");
                     autoSeedCurrentDataToFirebase();
                 }
                 return;
@@ -1364,74 +1553,7 @@ function initFirebaseService() {
         });
         firestoreUnsubscribers.push(unsubInv);
 
-        // 2. Escuchar Préstamos en Tiempo Real
-        const unsubLoans = firestoreDb.collection('loans').onSnapshot(snap => {
-            if (CONFIG.backendMode !== 'firebase') return;
-            if (snap.empty) {
-                if (appState.loans && appState.loans.length > 0) {
-                    console.log("Préstamos Firestore vacío; conservando historial de Sheets y sembrando en Firestore...");
-                    seedCurrentDataToFirebase(true);
-                }
-                return;
-            }
-            const loans = [];
-            snap.forEach(doc => {
-                loans.push({ docId: doc.id, ...doc.data() });
-            });
-            
-            // GUARDIA CRÍTICA CONTRA REGISTROS OBSOLETOS DE OCTUBRE:
-            // Si Firestore tiene menos préstamos que los que ya tenemos cargados desde Google Sheets
-            // (ej: Firestore tiene 12 préstamos viejos del 29/10 y Sheets tiene 100+ préstamos hasta hoy),
-            // NO sobreescribir la memoria con los datos viejos. En su lugar, sincronizar los datos de Sheets a Firestore.
-            if (appState.loans && appState.loans.length > loans.length && appState.loans.length > 5) {
-                console.warn(`Firestore está desactualizado (${loans.length} préstamos en Firestore vs ${appState.loans.length} en Google Sheets). Conservando datos de Sheets y sincronizando nube...`);
-                seedCurrentDataToFirebase(true);
-                return;
-            }
-
-            if (loans.length > 0 || appState.loans.length === 0) {
-                appState.loans = loans;
-                auditAndHealLocalInventory();
-                saveCurrentStateToOfflineCache();
-                renderLoansModule();
-                if (appState.isAdminLoggedIn) {
-                    updateAdminDashboard();
-                    renderAdminLoans(appState.activeAdminLoanFilter);
-                }
-            }
-        }, err => {
-            console.warn("Aviso escuchador préstamos Firestore:", err);
-        });
-        firestoreUnsubscribers.push(unsubLoans);
-
-        // 3. Escuchar Alumnos en Tiempo Real
-        const unsubStudents = firestoreDb.collection('students').onSnapshot(snap => {
-            if (CONFIG.backendMode !== 'firebase') return;
-            if (snap.empty && appState.students.length > 0) {
-                console.log("Padrón de alumnos Firestore vacío; conservando alumnos locales.");
-                return;
-            }
-            const students = [];
-            snap.forEach(doc => {
-                students.push({ ...doc.data() });
-            });
-            if (students.length > 0) {
-                if (appState.students && appState.students.length > students.length && appState.students.length > 5) {
-                    console.warn(`Firestore tiene menos alumnos (${students.length}) que Bóveda local (${appState.students.length}). Conservando Bóveda.`);
-                    return;
-                }
-                appState.students = students;
-                saveCurrentStateToOfflineCache();
-                if (appState.isAdminLoggedIn) {
-                    renderAdminStudentsList();
-                }
-            }
-        }, err => {
-            console.warn("Aviso escuchador alumnos Firestore:", err);
-        });
-        firestoreUnsubscribers.push(unsubStudents);
-
-        // 4. Escuchar Metadatos (Asignaturas, Último respaldo)
+        // 2. Escuchar Metadatos (Asignaturas, Último respaldo) - Lectura pública
         const unsubMeta = firestoreDb.collection('settings').doc('metadata').onSnapshot(doc => {
             if (doc.exists) {
                 const meta = doc.data();
@@ -1447,6 +1569,11 @@ function initFirebaseService() {
             console.warn("Aviso escuchador metadata Firestore:", err);
         });
         firestoreUnsubscribers.push(unsubMeta);
+
+        // 3. Escuchadores privados (Préstamos y Alumnos): solo si el Administrador está autenticado en Firebase Auth
+        if (isFirebaseAdminAuthenticated()) {
+            attachAdminFirestoreListeners();
+        }
 
         updateFirebaseBadge('online', 'En línea (Tiempo Real)');
         setConnectionState('firebase');
@@ -1472,23 +1599,32 @@ async function testFirebaseConnection() {
             firebase.initializeApp(CONFIG.firebaseConfig);
         }
         const db = firebase.firestore();
-        // Prueba de lectura y escritura en colección de diagnóstico
-        const testRef = db.collection('settings').doc('ping');
-        await testRef.set({ timestamp: getNowFormatted(), agent: 'AVP UFRO PWA' }, { merge: true });
-        
-        updateFirebaseBadge('online', 'En línea (Tiempo Real)');
-        setConnectionState('firebase');
-        showToast("¡Conexión con Firebase Firestore exitosa!", "success");
+        if (typeof firebase.auth === 'function') {
+            firebaseAuth = firebase.auth();
+        }
+        if (isFirebaseAdminAuthenticated()) {
+            // Prueba de lectura y escritura autenticada (Admin)
+            const testRef = db.collection('settings').doc('ping');
+            await testRef.set({ timestamp: getNowFormatted(), agent: 'AVP UFRO PWA', admin: firebaseAuth.currentUser.email || '' }, { merge: true });
+            updateFirebaseBadge('online', 'En línea (Tiempo Real)');
+            setConnectionState('firebase');
+            showToast("¡Conexión con Firebase Firestore y Auth verificada con éxito!", "success");
+        } else {
+            // Prueba de lectura pública cuando aún no ha iniciado sesión en Firebase Auth
+            await db.collection('inventory').limit(1).get();
+            updateFirebaseBadge('online', 'Lectura pública OK');
+            showToast("Lectura pública OK. Inicia sesión abajo en 'Autenticación Segura (Firebase Auth)' para habilitar permisos de administrador.", "info");
+        }
     } catch (err) {
         console.error("Error probando Firebase:", err);
         updateFirebaseBadge('offline', 'Fallo conexión');
-        showToast(`Fallo en Firebase: ${err.message}. Revisa tus reglas de seguridad en la consola.`, "danger");
+        showToast(`Fallo en Firebase: ${err.message}. Revisa tus reglas de seguridad e inicio de sesión.`, "danger");
     }
 }
 
 let isAutoSeedingActive = false;
 async function autoSeedCurrentDataToFirebase() {
-    if (isAutoSeedingActive || !firestoreDb) return;
+    if (isAutoSeedingActive || !firestoreDb || !isFirebaseAdminAuthenticated()) return;
     if (!appState.inventory || appState.inventory.length === 0) return;
     isAutoSeedingActive = true;
     try {
@@ -1508,6 +1644,13 @@ async function seedCurrentDataToFirebase(isSilent = false) {
             if (!isSilent) showToast("Debes conectar Firebase antes de sembrar los datos.", "warning");
             return;
         }
+    }
+
+    if (!isFirebaseAdminAuthenticated()) {
+        if (!isSilent) {
+            showToast("Inicia sesión con tu cuenta de Administrador en Firebase Auth (en esta misma sección) para sincronizar la nube.", "warning");
+        }
+        return;
     }
 
     if (!isSilent) {
@@ -1615,12 +1758,25 @@ async function seedCurrentDataToFirebase(isSilent = false) {
             totalBatches++;
         }
 
-        // 4. Subir Metadatos
+        // 4. Subir Metadatos y Contador Atómico de Préstamos
+        let maxLoanNum = 1000;
+        if (appState.loans && appState.loans.length > 0) {
+            appState.loans.forEach(l => {
+                if (l.id) {
+                    const num = extractLoanIdNumber(l.id);
+                    if (num > maxLoanNum) maxLoanNum = num;
+                }
+            });
+        }
         await firestoreDb.collection('settings').doc('metadata').set({
             subjects: appState.subjects || [],
             categories: appState.categories || [],
             lastSeeded: getNowFormatted(),
             lastBackupToSheets: getNowFormatted()
+        }, { merge: true });
+
+        await firestoreDb.collection('settings').doc('counter').set({
+            nextNumber: maxLoanNum + 1
         }, { merge: true });
 
         localStorage.setItem('audiolend_firebase_migrated_v4', 'true');
@@ -1663,17 +1819,38 @@ async function executeCheckoutFirebase(loanItems, progRetiro, progDevolucion, su
         const studentFullName = appState.validatedStudent.name + " " + (appState.validatedStudent.lastname || "");
         const dateStr = getNowFormatted();
         
-        // Calcular próximo ID de préstamo
-        let nextNumber = 1001;
-        if (appState.loans && appState.loans.length > 0) {
-            appState.loans.forEach(l => {
-                if (l.id && l.id.toString().startsWith("L-")) {
-                    const num = parseInt(l.id.toString().replace("L-", ""), 10);
-                    if (!isNaN(num) && num >= nextNumber) {
-                        nextNumber = num + 1;
-                    }
+        // Calcular próximo ID de préstamo mediante contador atómico en Firestore
+        let nextNumber = null;
+        try {
+            const counterRef = firestoreDb.collection('settings').doc('counter');
+            nextNumber = await firestoreDb.runTransaction(async (tx) => {
+                const counterDoc = await tx.get(counterRef);
+                if (counterDoc.exists && typeof counterDoc.data().nextNumber === 'number') {
+                    const current = counterDoc.data().nextNumber;
+                    tx.update(counterRef, { nextNumber: current + 1 });
+                    return current;
                 }
+                return null;
             });
+        } catch (counterErr) {
+            console.warn("Aviso contador atómico Firestore (usando respaldo determinista):", counterErr);
+            nextNumber = null;
+        }
+
+        if (!nextNumber) {
+            let fallbackNum = 1001;
+            if (appState.loans && appState.loans.length > 0) {
+                appState.loans.forEach(l => {
+                    if (l.id) {
+                        const num = extractLoanIdNumber(l.id);
+                        if (num >= fallbackNum) fallbackNum = num + 1;
+                    }
+                });
+            } else {
+                // Si el estudiante no tiene préstamos cargados y el contador aún no se sembró, usar ID único numérico
+                fallbackNum = 50000 + (Math.floor(Date.now() / 1000) % 49000);
+            }
+            nextNumber = fallbackNum;
         }
         const loanId = "L-" + nextNumber;
 
@@ -1702,19 +1879,25 @@ async function executeCheckoutFirebase(loanItems, progRetiro, progDevolucion, su
             });
         });
 
-        // 2. Descontar stock disponible en la colección de inventario
+        // 2. Descontar stock disponible en la colección de inventario (agrupado por documento para cumplir reglas estrictas)
         const invSnap = await firestoreDb.collection('inventory').get();
+        const qtyByName = {};
         for (const item of loanItems) {
             const cleanName = item.name.trim().toLowerCase();
-            invSnap.forEach(doc => {
-                const d = doc.data();
-                if ((d.name || '').trim().toLowerCase() === cleanName) {
-                    batch.update(doc.ref, {
-                        available: firebase.firestore.FieldValue.increment(-1)
-                    });
-                }
-            });
+            qtyByName[cleanName] = (qtyByName[cleanName] || 0) + 1;
         }
+        invSnap.forEach(doc => {
+            const d = doc.data();
+            const cleanName = (d.name || '').trim().toLowerCase();
+            const qty = qtyByName[cleanName] || 0;
+            if (qty > 0) {
+                const currentAvail = parseInt(d.available, 10) || 0;
+                const newAvail = Math.max(0, currentAvail - qty);
+                if (newAvail < currentAvail) {
+                    batch.update(doc.ref, { available: newAvail });
+                }
+            }
+        });
 
         await batch.commit();
 
@@ -2038,6 +2221,8 @@ async function backupFirestoreToGoogleSheets(silent = false) {
 
 function checkAndTriggerScheduledBackup() {
     if (CONFIG.backendMode !== 'firebase' || !firestoreDb) return;
+    if (!appState.isAdminLoggedIn || !isFirebaseAdminAuthenticated()) return;
+    if (!appState.loans || appState.loans.length === 0) return;
     
     const lastBackupStr = localStorage.getItem('audiolend_last_auto_backup_ts');
     const lastBackup = lastBackupStr ? parseInt(lastBackupStr, 10) : 0;
@@ -2048,6 +2233,37 @@ function checkAndTriggerScheduledBackup() {
     if (now - lastBackup >= EIGHT_HOURS_MS) {
         console.log("Ejecutando respaldo automático de la Bóveda en Google Sheets (3 veces al día)...");
         backupFirestoreToGoogleSheets(true);
+    }
+}
+
+async function triggerReorderGoogleSheet() {
+    if (!CONFIG.scriptUrl) {
+        showToast("Configura la URL de Google Apps Script para reordenar la planilla.", "warning");
+        return;
+    }
+    
+    if (!confirm("¿Deseas reordenar automáticamente todas las filas de la hoja 'Préstamos' en Google Sheets por ID de registro (L-1001 a L-9999)? Esta acción restaura el orden físico ascendente original.")) {
+        return;
+    }
+    
+    showToast("Reordenando filas de Google Sheets por ID cronológico...", "info");
+    try {
+        const response = await fetchWithRetry(`${CONFIG.scriptUrl}?action=sortSheet`, {
+            method: 'POST',
+            mode: 'cors',
+            headers: { 'Content-Type': 'text/plain' },
+            body: JSON.stringify({ timestamp: getNowFormatted() })
+        }, 1, 1500, 25000);
+        const data = await response.json();
+        if (data.status === 'success') {
+            showToast(data.message || "¡Hoja 'Préstamos' de Google Sheets reordenada por ID exitosamente!", "success");
+            loadData(true);
+        } else {
+            showToast(data.message || "Aviso al reordenar la hoja.", "warning");
+        }
+    } catch (e) {
+        console.error("Error al reordenar hoja:", e);
+        showToast("Error de conexión al reordenar la hoja de cálculo.", "danger");
     }
 }
 
@@ -2606,33 +2822,87 @@ function initEventListeners() {
         });
     }
     
-    dom.adminLoginForm.addEventListener('submit', (e) => {
+    function enterAdminDashboard(silent = false) {
+        appState.isAdminLoggedIn = true;
+        if (dom.adminLoginContainer) dom.adminLoginContainer.classList.add('hidden');
+        if (dom.adminDashboardContainer) dom.adminDashboardContainer.classList.remove('hidden');
+        if (dom.adminPassword) dom.adminPassword.value = '';
+        
+        if (dom.modeSwitchContainer) {
+            dom.modeSwitchContainer.classList.remove('hidden');
+        }
+        if (dom.btnRefresh) {
+            dom.btnRefresh.classList.remove('hidden');
+        }
+        
+        const activeSubtabBtn = document.querySelector(`.admin-subnav-btn[data-admin-target="${appState.activeAdminSubtab}"]`);
+        if (activeSubtabBtn) activeSubtabBtn.click();
+        updateAdminDashboard();
+        if (firebaseAuth) updateFirebaseAuthUI(firebaseAuth.currentUser);
+        if (!silent) {
+            showToast(isFirebaseAdminAuthenticated() ? "Acceso Administrador verificado con Firebase Auth" : "Acceso Administrador AVP verificado", "success");
+        }
+    }
+    window.enterAdminDashboard = enterAdminDashboard;
+
+    // Pre-cargar último correo de administrador utilizado
+    const savedAdminEmail = localStorage.getItem('audiolend_admin_email');
+    if (savedAdminEmail) {
+        if (dom.adminEmail) dom.adminEmail.value = savedAdminEmail;
+        if (dom.firebaseSettingsEmail) dom.firebaseSettingsEmail.value = savedAdminEmail;
+    }
+
+    dom.adminLoginForm.addEventListener('submit', async (e) => {
         e.preventDefault();
-        if (dom.adminPassword.value === CONFIG.adminPassword) {
-            appState.isAdminLoggedIn = true;
-            dom.adminLoginContainer.classList.add('hidden');
-            dom.adminDashboardContainer.classList.remove('hidden');
-            dom.adminPassword.value = '';
-            
-            if (dom.modeSwitchContainer) {
-                dom.modeSwitchContainer.classList.remove('hidden');
+        const emailVal = dom.adminEmail ? dom.adminEmail.value.trim() : '';
+        const passVal = dom.adminPassword ? dom.adminPassword.value : '';
+        const useFirebaseAuth = !CONFIG.demoMode && CONFIG.backendMode === 'firebase' && CONFIG.firebaseConfig && CONFIG.firebaseConfig.projectId && typeof firebase !== 'undefined' && typeof firebase.auth === 'function';
+
+        if (useFirebaseAuth && emailVal) {
+            if (dom.btnAdminLoginSubmit) {
+                dom.btnAdminLoginSubmit.disabled = true;
+                dom.btnAdminLoginSubmit.innerHTML = '<i data-lucide="loader" class="spin"></i> Verificando con Firebase...';
+                if (window.lucide) lucide.createIcons();
             }
-            if (dom.btnRefresh) {
-                dom.btnRefresh.classList.remove('hidden');
+            try {
+                await signInFirebaseAdmin(emailVal, passVal);
+                enterAdminDashboard(false);
+            } catch (authErr) {
+                console.error("Error Firebase Auth login:", authErr);
+                showToast(formatFirebaseAuthError(authErr), "danger");
+            } finally {
+                if (dom.btnAdminLoginSubmit) {
+                    dom.btnAdminLoginSubmit.disabled = false;
+                    dom.btnAdminLoginSubmit.innerHTML = '<i data-lucide="log-in"></i> Iniciar Sesión';
+                    if (window.lucide) lucide.createIcons();
+                }
             }
-            
-            document.querySelector(`.admin-subnav-btn[data-admin-target="${appState.activeAdminSubtab}"]`).click();
-            updateAdminDashboard();
-            showToast("Acceso Administrador AVP verificado", "success");
+            return;
+        }
+
+        // Respaldo: acceso con clave local (Modo Sheets, Modo Demo, o configuración inicial antes de vincular Firebase Auth)
+        if (passVal === CONFIG.adminPassword) {
+            enterAdminDashboard(false);
+            if (useFirebaseAuth && !isFirebaseAdminAuthenticated()) {
+                showToast("Ingresaste en modo local. Para escribir en Firebase con reglas permanentes, inicia sesión en Ajustes → Firebase Auth.", "info");
+            }
         } else {
-            showToast("Contraseña incorrecta", "danger");
+            showToast(useFirebaseAuth ? "Ingresa tu correo y contraseña de administrador Firebase (o clave local)." : "Contraseña incorrecta", "danger");
         }
     });
     
     [dom.btnLogout, dom.btnLogoutSubnav].forEach(btn => {
         if (btn) {
-            btn.addEventListener('click', () => {
+            btn.addEventListener('click', async () => {
                 appState.isAdminLoggedIn = false;
+                detachAdminFirestoreListeners();
+                if (firebaseAuth && firebaseAuth.currentUser) {
+                    try {
+                        await firebaseAuth.signOut();
+                    } catch (e) {
+                        console.warn("Aviso al cerrar sesión Firebase:", e);
+                    }
+                }
                 dom.adminLoginContainer.classList.remove('hidden');
                 dom.adminDashboardContainer.classList.add('hidden');
                 
@@ -2648,6 +2918,39 @@ function initEventListeners() {
             });
         }
     });
+
+    if (dom.btnFirebaseInlineSignin) {
+        dom.btnFirebaseInlineSignin.addEventListener('click', async () => {
+            const emailVal = dom.firebaseSettingsEmail ? dom.firebaseSettingsEmail.value.trim() : '';
+            const passVal = dom.firebaseSettingsPassword ? dom.firebaseSettingsPassword.value : '';
+            if (!emailVal || !passVal) {
+                showToast("Ingresa tu correo y contraseña de administrador Firebase.", "warning");
+                return;
+            }
+            dom.btnFirebaseInlineSignin.disabled = true;
+            try {
+                await signInFirebaseAdmin(emailVal, passVal);
+                if (dom.firebaseSettingsPassword) dom.firebaseSettingsPassword.value = '';
+                showToast("¡Cuenta Administrador conectada con Firebase Auth!", "success");
+            } catch (authErr) {
+                console.error("Error conectando Firebase Auth:", authErr);
+                showToast(formatFirebaseAuthError(authErr), "danger");
+            } finally {
+                dom.btnFirebaseInlineSignin.disabled = false;
+            }
+        });
+    }
+
+    if (dom.btnFirebaseSignout) {
+        dom.btnFirebaseSignout.addEventListener('click', async () => {
+            if (firebaseAuth && firebaseAuth.currentUser) {
+                await firebaseAuth.signOut();
+                detachAdminFirestoreListeners();
+                updateFirebaseAuthUI(null);
+                showToast("Sesión de Firebase Auth cerrada.", "info");
+            }
+        });
+    }
     
     if (dom.btnToggleAllLoans) {
         dom.btnToggleAllLoans.addEventListener('click', () => {
@@ -2673,6 +2976,14 @@ function initEventListeners() {
         });
     }
 
+    [dom.btnReorderSheet, dom.btnReorderSheetLoans].forEach(btn => {
+        if (btn) {
+            btn.addEventListener('click', () => {
+                triggerReorderGoogleSheet();
+            });
+        }
+    });
+
     if (dom.btnTriggerBackupNow) {
         dom.btnTriggerBackupNow.addEventListener('click', () => {
             backupFirestoreToGoogleSheets();
@@ -2697,6 +3008,7 @@ function initEventListeners() {
                     firestoreUnsubscribers.forEach(fn => { try { fn(); } catch(err){} });
                     firestoreUnsubscribers = [];
                 }
+                detachAdminFirestoreListeners();
                 updateFirebaseBadge('pending', 'Inactivo (Modo Sheets)');
                 loadData(true);
                 showToast("Cambiado a modo Google Sheets tradicional", "info");
@@ -3099,9 +3411,42 @@ function verifyStudent() {
     if (CONFIG.demoMode) {
         showToast("Estudiante no registrado en la carrera de Periodismo.", "danger");
         resetStudentValidation();
+    } else if (CONFIG.backendMode === 'firebase' && firestoreDb) {
+        // Búsqueda privada de un único documento por RUT exacto (no expone el padrón completo)
+        executeVerifyStudentFirebase(formattedRut, cleanSearch);
     } else {
         // Fallback a Google Sheets en caso de que el alumno haya sido agregado recientemente
         executeVerifyStudentApi(formattedRut);
+    }
+}
+
+async function executeVerifyStudentFirebase(formattedRut, cleanSearch) {
+    if (dom.btnVerifyStudent) dom.btnVerifyStudent.disabled = true;
+    try {
+        const docSnap = await firestoreDb.collection('students').doc(cleanSearch).get();
+        if (docSnap.exists) {
+            const studentData = docSnap.data();
+            processStudentVerificationResult(studentData);
+        } else {
+            // Si no existe en Firestore y hay scriptUrl configurada, comprobar respaldo en Sheets solo si no se ha migrado
+            const isMigrated = localStorage.getItem('audiolend_firebase_migrated_v4') === 'true';
+            if (!isMigrated && CONFIG.scriptUrl) {
+                executeVerifyStudentApi(formattedRut);
+            } else {
+                showToast("Estudiante no registrado en la carrera de Periodismo.", "danger");
+                resetStudentValidation();
+            }
+        }
+    } catch (e) {
+        console.warn("Error al verificar RUT en Firestore:", e);
+        if (CONFIG.scriptUrl) {
+            executeVerifyStudentApi(formattedRut);
+        } else {
+            showToast("No se pudo verificar el RUT en Firebase.", "danger");
+            resetStudentValidation();
+        }
+    } finally {
+        if (dom.btnVerifyStudent) dom.btnVerifyStudent.disabled = false;
     }
 }
 
@@ -3391,72 +3736,108 @@ async function processLoanCheckout() {
 }
 
 async function executeCheckoutApi(loanItems, progRetiro, progDevolucion, subject) {
-    showToast("Enviando solicitud a Google Sheets...", "info");
-    if (dom.btnConfirmLoan) {
-        dom.btnConfirmLoan.disabled = true;
-        dom.btnConfirmLoan.innerHTML = '<i data-lucide="loader" class="spin"></i> Procesando solicitud...';
-        if (window.lucide) lucide.createIcons();
+    // 1. Calcular próximo ID de préstamo localmente de forma determinista
+    let nextIdNumber = 1001;
+    if (appState.loans && appState.loans.length > 0) {
+        appState.loans.forEach(l => {
+            if (l.id) {
+                const num = extractLoanIdNumber(l.id);
+                if (num >= nextIdNumber) nextIdNumber = num + 1;
+            }
+        });
     }
-    
-    // Identificador único de transacción para deduplicación estricta en servidor
-    const requestId = 'req_' + Date.now() + '_' + Math.random().toString(36).substr(2, 7);
-    
-    try {
-        const payload = {
-            requestId: requestId,
-            student: appState.validatedStudent,
-            items: loanItems,
-            timestamp: getNowFormatted(),
+    const loanId = "L-" + nextIdNumber;
+    const dateStr = getNowFormatted();
+    const studentFullName = appState.validatedStudent.name + " " + (appState.validatedStudent.lastname || "");
+    const studentEmail = appState.validatedStudent.email;
+    const studentRut = appState.validatedStudent.rut;
+
+    // 2. Aplicar cambio optimista inmediato en memoria y caché local (<10ms)
+    loanItems.forEach(loanItem => {
+        appState.loans.push({
+            id: loanId,
+            rut: studentRut,
+            name: studentFullName,
+            email: studentEmail,
+            item: loanItem.name,
+            code: loanItem.code || "Pte. Entrega",
+            dateOut: dateStr,
+            dateDeliver: "",
+            dateIn: "",
+            status: "Solicitado",
             progRetiro: progRetiro,
             progDevolucion: progDevolucion,
-            subject: subject
-        };
-        
-        // Timeout de 32 segundos sin reintentos ciegos para evitar duplicación de solicitudes
-        const response = await fetchWithTimeout(`${CONFIG.scriptUrl}?action=createLoan`, {
+            subject: subject,
+            obs: "",
+            obsReturn: "",
+            daysOverdue: 0
+        });
+
+        // Descontar stock disponible en memoria
+        const invItem = appState.inventory.find(i => (i.id && i.id === loanItem.itemId) || (i.name && i.name.toLowerCase().trim() === loanItem.name.toLowerCase().trim()));
+        if (invItem && invItem.available > 0) {
+            invItem.available--;
+        }
+    });
+
+    saveCurrentStateToOfflineCache();
+    renderLoansModule();
+    if (appState.isAdminLoggedIn) {
+        updateAdminDashboard();
+        renderAdminLoans(appState.activeAdminLoanFilter);
+    }
+
+    // 3. Respuesta visual inmediata para el estudiante (<50ms, sin bloqueos ni esperas)
+    showToast("¡Solicitud registrada con éxito!", "success");
+    showSuccessModal({
+        id: loanId,
+        student: studentFullName,
+        email: studentEmail,
+        items: loanItems,
+        progRetiro: progRetiro,
+        progDevolucion: progDevolucion
+    });
+    resetCheckoutFlow();
+
+    if (dom.btnConfirmLoan) {
+        dom.btnConfirmLoan.disabled = false;
+        dom.btnConfirmLoan.innerHTML = '<i data-lucide="send"></i> Enviar Solicitud de Préstamo';
+        if (window.lucide) lucide.createIcons();
+    }
+
+    // 4. Sincronización asíncrona en segundo plano con Google Sheets
+    const requestId = 'req_' + Date.now() + '_' + Math.random().toString(36).substr(2, 7);
+    const payload = {
+        requestId: requestId,
+        loanId: loanId,
+        student: { rut: studentRut, name: studentFullName, email: studentEmail },
+        items: loanItems,
+        timestamp: dateStr,
+        progRetiro: progRetiro,
+        progDevolucion: progDevolucion,
+        subject: subject
+    };
+
+    if (CONFIG.scriptUrl) {
+        fetchWithTimeout(`${CONFIG.scriptUrl}?action=createLoan`, {
             method: 'POST',
             mode: 'cors',
             headers: { 'Content-Type': 'text/plain' },
             body: JSON.stringify(payload)
-        }, 32000);
-        
-        const textData = await response.text();
-        let data;
-        try {
-            data = JSON.parse(textData);
-        } catch (parseErr) {
-            console.error("La respuesta del script no es un JSON válido:", textData);
-            if (textData.includes("html") || textData.includes("Error") || textData.includes("authorization")) {
-                throw new Error("El script de Google Sheets arrojó un error de ejecución. Verifica la implementación web en Apps Script.");
+        }, 32000).then(res => res.json()).then(data => {
+            if (data.status === "success") {
+                console.log("[AVP] Solicitud confirmada en Google Sheets en segundo plano:", data);
+            } else {
+                console.warn("[AVP] Aviso del servidor en solicitud:", data);
             }
-            throw new Error("Respuesta inválida del servidor.");
-        }
-        
-        if (data.status === "success") {
-            showToast(data.message || `Solicitud registrada con éxito.`, "success");
-            const studentFullName = appState.validatedStudent.name + " " + (appState.validatedStudent.lastname || "");
-            showSuccessModal({
-                id: data.loanId || "Solicitud registrada",
-                student: studentFullName,
-                email: appState.validatedStudent.email,
-                items: loanItems,
-                progRetiro: progRetiro,
-                progDevolucion: progDevolucion
+        }).catch(err => {
+            console.warn("[AVP] Error de red al registrar solicitud, guardando en cola offline:", err);
+            addToOfflineQueue({
+                action: 'createLoan',
+                payload: payload,
+                description: `Solicitud préstamo #${loanId} (${studentFullName})`
             });
-            loadData(false);
-        } else {
-            showToast(data.message || "Error al solicitar préstamo.", "danger");
-            if (dom.btnConfirmLoan) dom.btnConfirmLoan.disabled = false;
-        }
-    } catch (e) {
-        console.error("Error al procesar solicitud:", e);
-        showToast(`Error de conexión al registrar solicitud: ${e.message || "Error de red."}. Por favor reintenta.`, "danger");
-        if (dom.btnConfirmLoan) dom.btnConfirmLoan.disabled = false;
-    } finally {
-        if (dom.btnConfirmLoan) {
-            dom.btnConfirmLoan.innerHTML = '<i data-lucide="send"></i> Enviar Solicitud de Préstamo';
-            if (window.lucide) lucide.createIcons();
-        }
+        });
     }
 }
 
@@ -3761,7 +4142,7 @@ async function confirmPhysicalDelivery() {
             executeCancelLoanFirebase(loanId);
         } else {
             saveCurrentStateToOfflineCache();
-            showToast("Solicitud anulada. Sincronizando con Google Sheets...", "info");
+            showToast("Solicitud anulada con éxito.", "info");
             if (appState.isAdminLoggedIn) {
                 updateAdminDashboard();
                 renderAdminLoans(appState.activeAdminLoanFilter);
@@ -3823,7 +4204,7 @@ async function confirmPhysicalDelivery() {
         executeDeliverLoanFirebase(loanId, activeItems, itemsPayload, cancelledPayload, globalObsVal);
     } else {
         saveCurrentStateToOfflineCache();
-        showToast(`Retiro físico confirmado. Sincronizando con Google Sheets...`, "info");
+        showToast("¡Retiro físico confirmado exitosamente!", "success");
         if (appState.isAdminLoggedIn) {
             updateAdminDashboard();
             renderAdminLoans(appState.activeAdminLoanFilter);
@@ -3841,31 +4222,27 @@ async function executeDeliverLoanApi(loanId, items, cancelledItems) {
         timestamp: getNowFormatted()
     };
     
-    try {
-        const response = await fetchWithRetry(`${CONFIG.scriptUrl}?action=deliverLoan`, {
-            method: 'POST',
-            mode: 'cors',
-            headers: { 'Content-Type': 'text/plain' },
-            body: JSON.stringify(payload)
-        }, 1, 1500, 35000);
-        
-        const data = await response.json();
+    if (!CONFIG.scriptUrl) return;
+
+    fetchWithTimeout(`${CONFIG.scriptUrl}?action=deliverLoan`, {
+        method: 'POST',
+        mode: 'cors',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify(payload)
+    }, 32000).then(res => res.json()).then(data => {
         if (data.status === "success") {
-            showToast(data.message || "Retiro registrado con éxito en Google Sheets.", "success");
-            loadData(true);
+            console.log("[AVP] Entrega física confirmada en Google Sheets en segundo plano:", data);
         } else {
-            console.warn("Aviso del servidor al registrar entrega:", data);
-            showToast(data.message || "Aviso al registrar entrega.", "warning");
+            console.warn("[AVP] Aviso del servidor al registrar entrega:", data);
         }
-    } catch (e) {
-        console.warn("Error de conexión al entregar préstamo, encolando:", e);
+    }).catch(err => {
+        console.warn("[AVP] Error de red al registrar entrega física, encolando:", err);
         addToOfflineQueue({
             action: 'deliverLoan',
             payload: payload,
             description: `Entrega física préstamo #${loanId}`
         });
-        showToast("Sin conexión: Retiro guardado localmente. Se sincronizará automáticamente cuando vuelva Internet.", "warning");
-    }
+    });
 }
 
 // ==========================================
@@ -3926,7 +4303,7 @@ async function confirmReturnCheckout() {
     } else {
         applyReturnOptimisticState(loanId, obsReturnVal);
         saveCurrentStateToOfflineCache();
-        showToast("Devolución aplicada. Sincronizando con Google Sheets...", "info");
+        showToast("¡Devolución registrada con éxito!", "success");
         if (appState.isAdminLoggedIn) {
             updateAdminDashboard();
             renderAdminLoans(appState.activeAdminLoanFilter);
@@ -3945,31 +4322,27 @@ async function executeReturnApi(loanId, obsReturn) {
         items: loanItems.map(it => ({ name: it.item, code: it.code }))
     };
     
-    try {
-        const response = await fetchWithRetry(`${CONFIG.scriptUrl}?action=returnLoan`, {
-            method: 'POST',
-            mode: 'cors',
-            headers: { 'Content-Type': 'text/plain' },
-            body: JSON.stringify(payload)
-        }, 1, 1500, 35000);
-        
-        const data = await response.json();
+    if (!CONFIG.scriptUrl) return;
+
+    fetchWithTimeout(`${CONFIG.scriptUrl}?action=returnLoan`, {
+        method: 'POST',
+        mode: 'cors',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify(payload)
+    }, 32000).then(res => res.json()).then(data => {
         if (data.status === "success") {
-            showToast(data.message || "Devolución procesada e email enviado con éxito.", "success");
-            loadData(true);
+            console.log("[AVP] Devolución procesada en Google Sheets en segundo plano:", data);
         } else {
-            console.warn("Aviso del servidor en devolución:", data);
-            showToast(data.message || "Aviso en devolución.", "warning");
+            console.warn("[AVP] Aviso del servidor en devolución:", data);
         }
-    } catch (e) {
-        console.warn("Error de conexión al procesar devolución, encolando:", e);
+    }).catch(err => {
+        console.warn("[AVP] Error de red al procesar devolución, encolando:", err);
         addToOfflineQueue({
             action: 'returnLoan',
             payload: payload,
             description: `Devolución préstamo #${loanId}`
         });
-        showToast("Sin conexión: Devolución guardada localmente. Se sincronizará automáticamente.", "warning");
-    }
+    });
 }
 
 async function processCancelLoan(loanId) {
@@ -3997,7 +4370,7 @@ async function processCancelLoan(loanId) {
         executeCancelLoanFirebase(loanId);
     } else {
         saveCurrentStateToOfflineCache();
-        showToast("Anulación aplicada. Sincronizando con Google Sheets...", "info");
+        showToast("¡Préstamo anulado con éxito!", "success");
         if (appState.isAdminLoggedIn) {
             updateAdminDashboard();
             renderAdminLoans(appState.activeAdminLoanFilter);
@@ -4013,31 +4386,27 @@ async function executeCancelApi(loanId) {
         timestamp: getNowFormatted()
     };
     
-    try {
-        const response = await fetchWithRetry(`${CONFIG.scriptUrl}?action=cancelLoan`, {
-            method: 'POST',
-            mode: 'cors',
-            headers: { 'Content-Type': 'text/plain' },
-            body: JSON.stringify(payload)
-        }, 1, 1500, 35000);
-        
-        const data = await response.json();
+    if (!CONFIG.scriptUrl) return;
+
+    fetchWithTimeout(`${CONFIG.scriptUrl}?action=cancelLoan`, {
+        method: 'POST',
+        mode: 'cors',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify(payload)
+    }, 32000).then(res => res.json()).then(data => {
         if (data.status === "success") {
-            showToast("Préstamo anulado con éxito en Google Sheets.", "success");
-            loadData(true);
+            console.log("[AVP] Préstamo anulado en Google Sheets en segundo plano:", data);
         } else {
-            console.warn("Aviso del servidor en anulación:", data);
-            showToast(data.message || "Aviso al anular préstamo.", "warning");
+            console.warn("[AVP] Aviso del servidor en anulación:", data);
         }
-    } catch (e) {
-        console.warn("Error de conexión al anular préstamo, encolando:", e);
+    }).catch(err => {
+        console.warn("[AVP] Error de red al anular préstamo, encolando:", err);
         addToOfflineQueue({
             action: 'cancelLoan',
             payload: payload,
             description: `Anulación préstamo #${loanId}`
         });
-        showToast("Sin conexión: Anulación guardada localmente. Se sincronizará automáticamente.", "warning");
-    }
+    });
 }
 
 // ==========================================
@@ -4280,6 +4649,43 @@ function getGroupStatus(items) {
     return "Devuelto";
 }
 
+// ------------------------------------------
+// ORDENAMIENTO CRONOLÓGICO Y DETERMINISTA DE PRÉSTAMOS
+// ------------------------------------------
+function extractLoanIdNumber(idStr) {
+    if (!idStr) return 0;
+    const match = idStr.toString().match(/\d+/);
+    return match ? parseInt(match[0], 10) : 0;
+}
+
+function parseLoanDateToTimestamp(dateStr) {
+    if (!dateStr) return 0;
+    const d = parseDateString(dateStr);
+    return d ? d.getTime() : 0;
+}
+
+function sortLoansChronological(loans, newestFirst = true) {
+    if (!Array.isArray(loans)) return [];
+    return [...loans].sort((a, b) => {
+        const numA = extractLoanIdNumber(a.id);
+        const numB = extractLoanIdNumber(b.id);
+        
+        // 1. Criterio Maestro: Número de ID (ej: L-1050 > L-1049)
+        if (numA !== numB) {
+            return newestFirst ? (numB - numA) : (numA - numB);
+        }
+        
+        // 2. Criterio de Desempate: Marca de tiempo de registro / salida
+        const timeA = parseLoanDateToTimestamp(a.dateOut || a.progRetiro || a.dateDeliver);
+        const timeB = parseLoanDateToTimestamp(b.dateOut || b.progRetiro || b.dateDeliver);
+        if (timeA !== timeB) {
+            return newestFirst ? (timeB - timeA) : (timeA - timeB);
+        }
+        
+        return 0;
+    });
+}
+
 function groupLoansById(loans) {
     const groups = {};
     loans.forEach(loan => {
@@ -4326,7 +4732,7 @@ function groupLoansById(loans) {
         }
     });
     
-    return Object.values(groups).map(group => {
+    const list = Object.values(groups).map(group => {
         group.status = getGroupStatus(group.items);
         const returnedItems = group.items.filter(it => it.status === "Devuelto" && it.dateIn);
         if (returnedItems.length > 0) {
@@ -4334,6 +4740,9 @@ function groupLoansById(loans) {
         }
         return group;
     });
+
+    // Ordenamiento determinista: siempre los préstamos más recientes (mayor ID) primero
+    return sortLoansChronological(list, true);
 }
 
 // ==========================================
@@ -4741,7 +5150,8 @@ function renderAdminLoans(filter = "all") {
         });
     }
     
-    filtered = [...filtered].reverse();
+    // Ordenamiento cronológico garantizado (el préstamo más reciente con mayor ID siempre primero)
+    filtered = sortLoansChronological(filtered, true);
     
     if (filtered.length === 0) {
         let emptyMsg = "No hay solicitudes registradas.";

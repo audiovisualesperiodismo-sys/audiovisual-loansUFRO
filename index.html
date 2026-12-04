@@ -9,7 +9,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
     <!-- Estilos -->
-    <link rel="stylesheet" href="styles.css?v=50.0">
+    <link rel="stylesheet" href="styles.css?v=53.0">
     <!-- Lucide Icons para Iconos Premium -->
     <script src="https://unpkg.com/lucide@latest"></script>
     <!-- Chart.js para Analíticas -->
@@ -19,6 +19,7 @@
     
     <!-- Firebase SDK v10 (Compat para Vanilla JavaScript) -->
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
     
     <!-- PWA Manifest & Apple Web App Meta Tags (Fase 23) -->
@@ -291,11 +292,16 @@
                             <p>Ingresa la clave para acceder al panel de control y analíticas.</p>
                         </div>
                         <form id="admin-login-form">
+                            <div class="input-group" id="admin-email-group">
+                                <label for="admin-email">Correo Administrador (Firebase Auth)</label>
+                                <input type="email" id="admin-email" placeholder="tu-correo@ufrontera.cl" autocomplete="username">
+                                <span class="input-helper" id="admin-email-helper" style="font-size:0.75rem; color:var(--text-secondary);">Requerido en modo Firebase. En modo Sheets/Demo puedes dejarlo vacío.</span>
+                            </div>
                             <div class="input-group">
                                 <label for="admin-password">Contraseña</label>
-                                <input type="password" id="admin-password" placeholder="••••••••" required>
+                                <input type="password" id="admin-password" placeholder="••••••••" autocomplete="current-password" required>
                             </div>
-                            <button type="submit" class="btn btn-primary btn-full">
+                            <button type="submit" class="btn btn-primary btn-full" id="btn-admin-login-submit">
                                 <i data-lucide="log-in"></i> Iniciar Sesión
                             </button>
                         </form>
@@ -387,6 +393,10 @@
                                         <button class="btn btn-secondary" id="btn-manual-backup-sheet" style="display:flex; align-items:center; gap:6px; padding: 8px 12px; font-size: 0.8rem; font-weight:700; border-radius:8px;" title="Generar un respaldo instantáneo de toda la base de datos a Google Sheets">
                                             <i data-lucide="cloud-download" style="width:15px; height:15px;"></i>
                                             <span>Respaldar en Sheet</span>
+                                        </button>
+                                        <button class="btn btn-secondary" id="btn-reorder-sheet-loans" style="display:flex; align-items:center; gap:6px; padding: 8px 12px; font-size: 0.8rem; font-weight:700; border-radius:8px;" title="Reordenar automáticamente las filas de la hoja Google Sheets por ID de registro (L-1001 a L-9999)">
+                                            <i data-lucide="arrow-down-up" style="width:15px; height:15px;"></i>
+                                            <span>Reordenar Sheet</span>
                                         </button>
                                         <button class="btn btn-primary" id="btn-export-excel" style="display:flex; align-items:center; gap:6px; padding: 8px 14px; font-size: 0.8rem; font-weight:700; border-radius:8px;">
                                             <i data-lucide="download" style="width:15px; height:15px;"></i> Exportar Excel
@@ -729,6 +739,28 @@
                                     </button>
                                 </div>
 
+                                <!-- Caja de Autenticación Firebase Auth (Reglas de Seguridad Permanentes) -->
+                                <div class="backup-schedule-box" id="firebase-auth-settings-box" style="margin-top: 14px; border-color: rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.04); flex-direction: column; align-items: stretch; gap: 10px;">
+                                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                                        <div>
+                                            <strong style="color:var(--text-primary); display:block; font-size:0.85rem;"><i data-lucide="lock" style="width:15px; height:15px; display:inline; vertical-align:text-bottom; color:#059669;"></i> Autenticación Segura de Administrador (Firebase Auth)</strong>
+                                            <span id="firebase-auth-status-text" style="font-size:0.76rem; color:var(--text-secondary); display:block; margin-top:2px;">
+                                                Sin sesión iniciada en Firebase Auth. Inicia sesión para habilitar lectura y escritura con reglas permanentes.
+                                            </span>
+                                        </div>
+                                        <button type="button" class="btn btn-secondary hidden" id="btn-firebase-signout" style="padding: 6px 12px; font-size: 0.78rem; font-weight:700;">
+                                            <i data-lucide="log-out" style="width:13px; height:13px;"></i> Cerrar Sesión Firebase
+                                        </button>
+                                    </div>
+                                    <div id="firebase-inline-signin" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                                        <input type="email" id="firebase-settings-email" placeholder="Correo admin Firebase" class="select-input" style="flex:1; min-width:190px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--glass-border); font-size: 0.82rem; background:#fff;">
+                                        <input type="password" id="firebase-settings-password" placeholder="Contraseña Firebase" class="select-input" style="flex:1; min-width:160px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--glass-border); font-size: 0.82rem; background:#fff;">
+                                        <button type="button" class="btn btn-primary" id="btn-firebase-inline-signin" style="padding: 8px 14px; font-size: 0.8rem; display:flex; align-items:center; gap:6px; white-space:nowrap;">
+                                            <i data-lucide="key-round" style="width:14px; height:14px;"></i> Conectar Cuenta Admin
+                                        </button>
+                                    </div>
+                                </div>
+
                                 <!-- Caja de Respaldo a Google Sheets -->
                                 <div class="backup-schedule-box">
                                     <div>
@@ -737,9 +769,14 @@
                                             Programado automáticamente <strong>3 veces al día</strong> (08:00, 14:00, 20:00 hrs). Último respaldo registrado: <code id="display-last-backup-time">Sin registros recientes</code>
                                         </span>
                                     </div>
-                                    <button type="button" class="btn btn-secondary" id="btn-trigger-backup-now" style="display:flex; align-items:center; gap:6px; padding: 7px 12px; font-size: 0.78rem; font-weight:700; white-space:nowrap;">
-                                        <i data-lucide="refresh-cw" style="width:13px; height:13px;"></i> Respaldar en Sheet Ahora
-                                    </button>
+                                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                                        <button type="button" class="btn btn-secondary" id="btn-reorder-sheet" style="display:flex; align-items:center; gap:6px; padding: 7px 12px; font-size: 0.78rem; font-weight:700; white-space:nowrap;" title="Reordenar las filas de la hoja de cálculo por ID de registro (L-1001 a L-9999)">
+                                            <i data-lucide="arrow-down-up" style="width:13px; height:13px;"></i> Reordenar Sheet
+                                        </button>
+                                        <button type="button" class="btn btn-secondary" id="btn-trigger-backup-now" style="display:flex; align-items:center; gap:6px; padding: 7px 12px; font-size: 0.78rem; font-weight:700; white-space:nowrap;">
+                                            <i data-lucide="refresh-cw" style="width:13px; height:13px;"></i> Respaldar en Sheet Ahora
+                                        </button>
+                                    </div>
                                 </div>
                             </div>
                         </div>
@@ -1216,6 +1253,6 @@
     <div id="toast-container"></div>
 
     <!-- Inicialización de Scripts -->
-    <script src="app.js?v=50.0"></script>
+    <script src="app.js?v=53.0"></script></script>
 </body>
 </html>
