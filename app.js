@@ -2856,9 +2856,9 @@ function initEventListeners() {
         e.preventDefault();
         const emailVal = dom.adminEmail ? dom.adminEmail.value.trim() : '';
         const passVal = dom.adminPassword ? dom.adminPassword.value : '';
-        const useFirebaseAuth = !CONFIG.demoMode && CONFIG.backendMode === 'firebase' && CONFIG.firebaseConfig && CONFIG.firebaseConfig.projectId && typeof firebase !== 'undefined' && typeof firebase.auth === 'function';
+        const hasFirebaseConfig = !!(CONFIG.firebaseConfig && CONFIG.firebaseConfig.projectId && typeof firebase !== 'undefined' && typeof firebase.auth === 'function');
 
-        if (useFirebaseAuth && emailVal) {
+        if (!CONFIG.demoMode && hasFirebaseConfig && emailVal) {
             if (dom.btnAdminLoginSubmit) {
                 dom.btnAdminLoginSubmit.disabled = true;
                 dom.btnAdminLoginSubmit.innerHTML = '<i data-lucide="loader" class="spin"></i> Verificando con Firebase...';
@@ -2883,11 +2883,13 @@ function initEventListeners() {
         // Respaldo: acceso con clave local (Modo Sheets, Modo Demo, o configuración inicial antes de vincular Firebase Auth)
         if (passVal === CONFIG.adminPassword) {
             enterAdminDashboard(false);
-            if (useFirebaseAuth && !isFirebaseAdminAuthenticated()) {
+            if (hasFirebaseConfig && CONFIG.backendMode === 'firebase' && !isFirebaseAdminAuthenticated()) {
                 showToast("Ingresaste en modo local. Para escribir en Firebase con reglas permanentes, inicia sesión en Ajustes → Firebase Auth.", "info");
             }
+        } else if (emailVal && !hasFirebaseConfig) {
+            showToast("Este navegador aún no tiene guardado firebaseConfig. Ingresa primero con tu clave local para configurarlo en Ajustes.", "warning");
         } else {
-            showToast(useFirebaseAuth ? "Ingresa tu correo y contraseña de administrador Firebase (o clave local)." : "Contraseña incorrecta", "danger");
+            showToast(hasFirebaseConfig ? "Ingresa tu correo y contraseña de administrador Firebase (o tu clave local)." : "Contraseña incorrecta", "danger");
         }
     });
     
