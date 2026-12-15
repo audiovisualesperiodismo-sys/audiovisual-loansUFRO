@@ -1380,7 +1380,7 @@ function attachAdminFirestoreListeners() {
 
     // Escuchador Admin 1: Préstamos en Tiempo Real (Firestore es la fuente de verdad en modo Firebase)
     const unsubLoans = firestoreDb.collection('loans').onSnapshot(snap => {
-        if (CONFIG.backendMode !== 'firebase') return;
+        if (CONFIG.backendMode !== 'firebase' || isSeedingInProgress) return;
         const loans = [];
         snap.forEach(doc => {
             loans.push({ docId: doc.id, ...doc.data() });
@@ -1402,7 +1402,7 @@ function attachAdminFirestoreListeners() {
 
     // Escuchador Admin 2: Alumnos en Tiempo Real
     const unsubStudents = firestoreDb.collection('students').onSnapshot(snap => {
-        if (CONFIG.backendMode !== 'firebase') return;
+        if (CONFIG.backendMode !== 'firebase' || isSeedingInProgress) return;
         const students = [];
         snap.forEach(doc => {
             students.push({ ...doc.data() });
@@ -1507,7 +1507,7 @@ function initFirebaseService() {
 
         // 1. Escuchar Inventario en Tiempo Real (Público: visible para catálogo de alumnos y admin)
         const unsubInv = firestoreDb.collection('inventory').onSnapshot(snap => {
-            if (CONFIG.backendMode !== 'firebase') return;
+            if (CONFIG.backendMode !== 'firebase' || isSeedingInProgress) return;
             const items = [];
             snap.forEach(doc => {
                 const data = doc.data();
@@ -1620,7 +1620,7 @@ async function autoSeedCurrentDataToFirebase() {
 }
 
 let isSeedingInProgress = false;
-async function seedCurrentDataToFirebase(isSilent = false) {
+async function seedCurrentDataToFirebase(isSilent = false, skipConfirm = false) {
     if (isSeedingInProgress) {
         if (!isSilent) showToast("Ya hay una sincronización hacia Firebase en curso.", "info");
         return;
@@ -1640,34 +1640,50 @@ async function seedCurrentDataToFirebase(isSilent = false) {
         return;
     }
 
-    if (!isSilent) {
-        if (!confirm(`¿Deseas migrar todo el catálogo actual (${appState.inventory.length} equipos, ${appState.students.length} alumnos y ${appState.loans.length} préstamos) a Firebase Firestore? Esta acción limpiará datos obsoletos de prueba y pondrá la nube al día.`)) {
+    // Congelar copias locales ANTES de tocar Firestore para que ningún onSnapshot intermedio borre la memoria
+    const snapshotInventory = [...(appState.inventory || [])];
+    const snapshotStudents = [...(appState.students || [])];
+    const snapshotLoans = [...(appState.loans || [])];
+    const snapshotSubjects = [...(appState.subjects || [])];
+    const snapshotCategories = [...(appState.categories || [])];
+
+    if (snapshotInventory.length === 0 && snapshotLoans.length === 0 && snapshotStudents.length === 0) {
+        if (!isSilent) showToast("No hay datos cargados para subir a Firebase. Verifica la conexión con Google Sheets primero.", "warning");
+        return;
+    }
+
+    if (!isSilent && !skipConfirm) {
+        if (!confirm(`¿Deseas migrar todo el catálogo actual (${snapshotInventory.length} equipos, ${snapshotStudents.length} alumnos y ${snapshotLoans.length} préstamos) a Firebase Firestore? Esta acción pondrá la nube al día.`)) {
             return;
         }
-        showToast("Subiendo catálogo actualizado a Firebase Firestore...", "info");
+    }
+    if (!isSilent) {
+        showToast(`Subiendo ${snapshotInventory.length} equipos, ${snapshotStudents.length} alumnos y ${snapshotLoans.length} préstamos a Firebase...`, "info");
     }
 
     isSeedingInProgress = true;
     try {
         let totalBatches = 0;
         
-        // 0. Depuración de documentos viejos de préstamos en Firestore para evitar residuos de octubre
-        try {
-            const oldLoansSnap = await firestoreDb.collection('loans').get();
-            if (!oldLoansSnap.empty) {
-                const deleteChunks = chunkArray(oldLoansSnap.docs, 300);
-                for (const chunk of deleteChunks) {
-                    const delBatch = firestoreDb.batch();
-                    chunk.forEach(d => delBatch.delete(d.ref));
-                    await delBatch.commit();
+        // 0. Depurar documentos antiguos de préstamos SOLO si tenemos préstamos reales que subir
+        if (snapshotLoans.length > 0) {
+            try {
+                const oldLoansSnap = await firestoreDb.collection('loans').get();
+                if (!oldLoansSnap.empty) {
+                    const deleteChunks = chunkArray(oldLoansSnap.docs, 300);
+                    for (const chunk of deleteChunks) {
+                        const delBatch = firestoreDb.batch();
+                        chunk.forEach(d => delBatch.delete(d.ref));
+                        await delBatch.commit();
+                    }
                 }
+            } catch (delErr) {
+                console.warn("Aviso al depurar préstamos obsoletos de Firestore:", delErr);
             }
-        } catch (delErr) {
-            console.warn("Aviso al depurar préstamos obsoletos de Firestore:", delErr);
         }
 
         // 1. Subir Inventario
-        const invChunks = chunkArray(appState.inventory, 300);
+        const invChunks = chunkArray(snapshotInventory, 300);
         for (const chunk of invChunks) {
             const batch = firestoreDb.batch();
             chunk.forEach(item => {
@@ -1692,7 +1708,7 @@ async function seedCurrentDataToFirebase(isSilent = false) {
         }
 
         // 2. Subir Alumnos
-        const studentChunks = chunkArray(appState.students, 300);
+        const studentChunks = chunkArray(snapshotStudents, 300);
         for (const chunk of studentChunks) {
             const batch = firestoreDb.batch();
             chunk.forEach(st => {
@@ -1714,7 +1730,7 @@ async function seedCurrentDataToFirebase(isSilent = false) {
         }
 
         // 3. Subir Préstamos con claves únicas (evita colisión cuando un pedido tiene 2+ unidades del mismo equipo)
-        const loanChunks = chunkArray(appState.loans, 300);
+        const loanChunks = chunkArray(snapshotLoans, 300);
         let globalLoanIdx = 0;
         for (const chunk of loanChunks) {
             const batch = firestoreDb.batch();
@@ -1750,17 +1766,15 @@ async function seedCurrentDataToFirebase(isSilent = false) {
 
         // 4. Subir Metadatos y Contador Atómico de Préstamos
         let maxLoanNum = 1000;
-        if (appState.loans && appState.loans.length > 0) {
-            appState.loans.forEach(l => {
-                if (l.id) {
-                    const num = extractLoanIdNumber(l.id);
-                    if (num > maxLoanNum) maxLoanNum = num;
-                }
-            });
-        }
+        snapshotLoans.forEach(l => {
+            if (l.id) {
+                const num = extractLoanIdNumber(l.id);
+                if (num > maxLoanNum) maxLoanNum = num;
+            }
+        });
         await firestoreDb.collection('settings').doc('metadata').set({
-            subjects: appState.subjects || [],
-            categories: appState.categories || [],
+            subjects: snapshotSubjects,
+            categories: snapshotCategories,
             lastSeeded: getNowFormatted(),
             lastBackupToSheets: getNowFormatted()
         }, { merge: true });
@@ -1769,22 +1783,43 @@ async function seedCurrentDataToFirebase(isSilent = false) {
             nextNumber: maxLoanNum + 1
         }, { merge: true });
 
+        // Restaurar memoria y renderizar inmediatamente
+        appState.inventory = snapshotInventory;
+        appState.students = snapshotStudents;
+        appState.loans = snapshotLoans;
+        auditAndHealLocalInventory();
+        saveCurrentStateToOfflineCache();
+
         localStorage.setItem('audiolend_firebase_migrated_v4', 'true');
         localStorage.setItem('audiolend_backend_mode', 'firebase');
         CONFIG.backendMode = 'firebase';
         if (dom.selectBackendMode) dom.selectBackendMode.value = 'firebase';
         updateFirebaseBadge('online', 'En línea (Tiempo Real)');
         setConnectionState('firebase');
+
+        renderLoansModule();
+        if (appState.isAdminLoggedIn) {
+            updateAdminDashboard();
+            renderAdminLoans(appState.activeAdminLoanFilter);
+            renderAdminStudentsList();
+            if (typeof renderAdminEquipmentStockModule === 'function') {
+                renderAdminEquipmentStockModule();
+            }
+        }
+
         if (!isSilent) {
-            showToast(`¡Nube puesta al día! ${appState.loans.length} préstamos sincronizados en tiempo real en Firebase.`, "success");
+            showToast(`¡Nube puesta al día! ${snapshotInventory.length} equipos, ${snapshotStudents.length} alumnos y ${snapshotLoans.length} préstamos sincronizados en Firebase.`, "success");
         } else {
-            console.log(`Auto-migración completada: ${appState.loans.length} préstamos sincronizados en Firebase.`);
+            console.log(`Auto-migración completada: ${snapshotLoans.length} préstamos sincronizados en Firebase.`);
         }
     } catch (err) {
         console.error("Error al sembrar en Firestore:", err);
         if (!isSilent) showToast(`Error durante la migración: ${err.message}`, "danger");
     } finally {
         isSeedingInProgress = false;
+        if (CONFIG.backendMode === 'firebase' && isFirebaseAdminAuthenticated()) {
+            attachAdminFirestoreListeners();
+        }
     }
 }
 
@@ -3045,12 +3080,22 @@ function initEventListeners() {
 
     if (dom.btnSeedFirebase) {
         dom.btnSeedFirebase.addEventListener('click', async () => {
-            if (!confirm(`¿Deseas descargar los datos más recientes de la Bóveda de Google Sheets y sincronizarlos a Firebase Firestore? Esto actualizará todos los préstamos históricos hasta hoy y pondrá la nube al día.`)) {
+            if (!isFirebaseAdminAuthenticated()) {
+                showToast("Primero inicia sesión en 'Autenticación Segura de Administrador (Firebase Auth)' abajo en esta misma pantalla.", "warning");
                 return;
             }
-            showToast("Descargando datos frescos desde Google Sheets...", "info");
-            await loadData(true, true, true);
-            await seedCurrentDataToFirebase(false);
+            if (!confirm(`¿Deseas descargar los datos más recientes de la Bóveda de Google Sheets y sincronizarlos a Firebase Firestore? Esto actualizará todos los equipos, alumnos y préstamos históricos hasta hoy.`)) {
+                return;
+            }
+            // Pausar escuchadores de Firestore mientras descargamos de Sheets para que un snapshot vacío no pise la descarga
+            isSeedingInProgress = true;
+            try {
+                showToast("Descargando datos frescos desde Google Sheets...", "info");
+                await loadData(true, true, true);
+            } finally {
+                isSeedingInProgress = false;
+            }
+            await seedCurrentDataToFirebase(false, true);
         });
     }
     
