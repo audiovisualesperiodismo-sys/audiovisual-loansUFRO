@@ -1378,58 +1378,36 @@ function attachAdminFirestoreListeners() {
     }
     detachAdminFirestoreListeners();
 
-    // Escuchador Admin 1: Préstamos en Tiempo Real
+    // Escuchador Admin 1: Préstamos en Tiempo Real (Firestore es la fuente de verdad en modo Firebase)
     const unsubLoans = firestoreDb.collection('loans').onSnapshot(snap => {
         if (CONFIG.backendMode !== 'firebase') return;
-        if (snap.empty) {
-            if (appState.loans && appState.loans.length > 0 && isFirebaseAdminAuthenticated()) {
-                console.log("Préstamos Firestore vacío; conservando historial de Sheets y sembrando en Firestore...");
-                seedCurrentDataToFirebase(true);
-            }
-            return;
-        }
         const loans = [];
         snap.forEach(doc => {
             loans.push({ docId: doc.id, ...doc.data() });
         });
 
-        if (appState.loans && appState.loans.length > loans.length && appState.loans.length > 5 && isFirebaseAdminAuthenticated()) {
-            console.warn(`Firestore está desactualizado (${loans.length} préstamos en Firestore vs ${appState.loans.length} en Google Sheets). Conservando datos de Sheets y sincronizando nube...`);
-            seedCurrentDataToFirebase(true);
-            return;
-        }
-
-        if (loans.length > 0 || appState.loans.length === 0) {
-            appState.loans = loans;
-            auditAndHealLocalInventory();
-            saveCurrentStateToOfflineCache();
-            renderLoansModule();
-            if (appState.isAdminLoggedIn) {
-                updateAdminDashboard();
-                renderAdminLoans(appState.activeAdminLoanFilter);
-            }
+        appState.loans = loans;
+        auditAndHealLocalInventory();
+        saveCurrentStateToOfflineCache();
+        renderLoansModule();
+        if (appState.isAdminLoggedIn) {
+            updateAdminDashboard();
+            renderAdminLoans(appState.activeAdminLoanFilter);
         }
     }, err => {
-        console.warn("Aviso escuchador préstamos Firestore:", err);
+        console.error("Error escuchador préstamos Firestore:", err);
+        showToast(`Error leyendo préstamos de Firebase: ${err.message}`, "danger");
     });
     firestoreAdminUnsubscribers.push(unsubLoans);
 
     // Escuchador Admin 2: Alumnos en Tiempo Real
     const unsubStudents = firestoreDb.collection('students').onSnapshot(snap => {
         if (CONFIG.backendMode !== 'firebase') return;
-        if (snap.empty && appState.students.length > 0) {
-            console.log("Padrón de alumnos Firestore vacío; conservando alumnos locales.");
-            return;
-        }
         const students = [];
         snap.forEach(doc => {
             students.push({ ...doc.data() });
         });
-        if (students.length > 0) {
-            if (appState.students && appState.students.length > students.length && appState.students.length > 5) {
-                console.warn(`Firestore tiene menos alumnos (${students.length}) que Bóveda local (${appState.students.length}). Conservando Bóveda.`);
-                return;
-            }
+        if (students.length > 0 || !snap.metadata.fromCache) {
             appState.students = students;
             saveCurrentStateToOfflineCache();
             if (appState.isAdminLoggedIn) {
@@ -1437,7 +1415,7 @@ function attachAdminFirestoreListeners() {
             }
         }
     }, err => {
-        console.warn("Aviso escuchador alumnos Firestore:", err);
+        console.error("Error escuchador alumnos Firestore:", err);
     });
     firestoreAdminUnsubscribers.push(unsubStudents);
 }
@@ -1530,23 +1508,12 @@ function initFirebaseService() {
         // 1. Escuchar Inventario en Tiempo Real (Público: visible para catálogo de alumnos y admin)
         const unsubInv = firestoreDb.collection('inventory').onSnapshot(snap => {
             if (CONFIG.backendMode !== 'firebase') return;
-            if (snap.empty) {
-                if (appState.inventory && appState.inventory.length > 0 && isFirebaseAdminAuthenticated()) {
-                    console.log("Inventario Firestore vacío. Sembrando automáticamente desde datos locales...");
-                    autoSeedCurrentDataToFirebase();
-                }
-                return;
-            }
             const items = [];
             snap.forEach(doc => {
                 const data = doc.data();
                 items.push({ id: doc.id, ...data });
             });
-            if (items.length > 0) {
-                if (appState.inventory && appState.inventory.length > items.length && appState.inventory.length > 5) {
-                    console.warn(`Firestore tiene menos equipos (${items.length}) que Bóveda local (${appState.inventory.length}). Conservando Bóveda.`);
-                    return;
-                }
+            if (items.length > 0 || !snap.metadata.fromCache) {
                 appState.inventory = groupInventoryItems(items);
                 appState.categories = [...new Set(appState.inventory.map(i => i.category))];
                 auditAndHealLocalInventory();
@@ -1563,7 +1530,7 @@ function initFirebaseService() {
                 }
             }
         }, err => {
-            console.warn("Aviso escuchador inventario Firestore:", err);
+            console.error("Error escuchador inventario Firestore:", err);
             updateFirebaseBadge('offline', 'Permiso denegado');
         });
         firestoreUnsubscribers.push(unsubInv);
@@ -1652,7 +1619,12 @@ async function autoSeedCurrentDataToFirebase() {
     }
 }
 
+let isSeedingInProgress = false;
 async function seedCurrentDataToFirebase(isSilent = false) {
+    if (isSeedingInProgress) {
+        if (!isSilent) showToast("Ya hay una sincronización hacia Firebase en curso.", "info");
+        return;
+    }
     if (!firestoreDb) {
         const ok = initFirebaseService();
         if (!ok || !firestoreDb) {
@@ -1675,6 +1647,7 @@ async function seedCurrentDataToFirebase(isSilent = false) {
         showToast("Subiendo catálogo actualizado a Firebase Firestore...", "info");
     }
 
+    isSeedingInProgress = true;
     try {
         let totalBatches = 0;
         
@@ -1740,33 +1713,35 @@ async function seedCurrentDataToFirebase(isSilent = false) {
             totalBatches++;
         }
 
-        // 3. Subir Préstamos con claves deterministas
+        // 3. Subir Préstamos con claves únicas (evita colisión cuando un pedido tiene 2+ unidades del mismo equipo)
         const loanChunks = chunkArray(appState.loans, 300);
+        let globalLoanIdx = 0;
         for (const chunk of loanChunks) {
             const batch = firestoreDb.batch();
-            chunk.forEach((l, idx) => {
-                const cleanId = (l.id || '').toString().trim();
+            chunk.forEach((l) => {
+                const idx = globalLoanIdx++;
+                const cleanId = (l.id || '').toString().trim().replace(/[\/\s]/g, '_');
                 const cleanItem = (l.item || '').toString().trim().replace(/[\/\s]/g, '_');
                 const cleanCode = (l.code || '').toString().trim().replace(/[\/\s]/g, '_');
-                const docKey = `${cleanId}_${cleanItem}_${cleanCode}` || (`loan_${idx}_` + Math.random().toString(36).substr(2, 6));
+                const docKey = `${cleanId}_${idx}_${cleanItem}_${cleanCode}`.slice(0, 120) || (`loan_${idx}_` + Math.random().toString(36).substr(2, 6));
                 const docRef = firestoreDb.collection('loans').doc(docKey);
                 batch.set(docRef, {
-                    id: l.id || "",
-                    rut: l.rut || "",
-                    name: l.name || "",
-                    email: l.email || "",
-                    item: l.item || "",
-                    code: l.code || "Pte. Entrega",
-                    status: l.status || "Solicitado",
-                    dateOut: l.dateOut || "",
-                    dateDeliver: l.dateDeliver || "",
-                    dateIn: l.dateIn || "",
-                    progRetiro: l.progRetiro || "",
-                    progDevolucion: l.progDevolucion || "",
-                    subject: l.subject || "",
-                    obs: l.obs || "",
-                    obsReturn: l.obsReturn || "",
-                    daysOverdue: l.daysOverdue || 0
+                    id: String(l.id || ""),
+                    rut: String(l.rut || ""),
+                    name: String(l.name || ""),
+                    email: String(l.email || ""),
+                    item: String(l.item || ""),
+                    code: String(l.code || "Pte. Entrega"),
+                    status: String(l.status || "Solicitado"),
+                    dateOut: String(l.dateOut || ""),
+                    dateDeliver: String(l.dateDeliver || ""),
+                    dateIn: String(l.dateIn || ""),
+                    progRetiro: String(l.progRetiro || ""),
+                    progDevolucion: String(l.progDevolucion || ""),
+                    subject: String(l.subject || ""),
+                    obs: String(l.obs || ""),
+                    obsReturn: String(l.obsReturn || ""),
+                    daysOverdue: Number(l.daysOverdue) || 0
                 });
             });
             await batch.commit();
@@ -1808,6 +1783,8 @@ async function seedCurrentDataToFirebase(isSilent = false) {
     } catch (err) {
         console.error("Error al sembrar en Firestore:", err);
         if (!isSilent) showToast(`Error durante la migración: ${err.message}`, "danger");
+    } finally {
+        isSeedingInProgress = false;
     }
 }
 
@@ -1874,23 +1851,23 @@ async function executeCheckoutFirebase(loanItems, progRetiro, progDevolucion, su
 
         const batch = firestoreDb.batch();
 
-        // 1. Crear documento de préstamo para cada ítem
+        // 1. Crear documento de préstamo para cada ítem (tipos estrictos compatibles con Firestore Rules)
         loanItems.forEach(item => {
             const loanRef = firestoreDb.collection('loans').doc();
             batch.set(loanRef, {
-                id: loanId,
-                rut: appState.validatedStudent.rut,
-                name: studentFullName,
-                email: appState.validatedStudent.email,
-                item: item.name,
+                id: String(loanId),
+                rut: String(appState.validatedStudent.rut || ""),
+                name: String(studentFullName || "").trim(),
+                email: String(appState.validatedStudent.email || ""),
+                item: String(item.name || "").trim(),
                 code: "Pte. Entrega",
                 status: "Solicitado",
-                dateOut: dateStr,
+                dateOut: String(dateStr || ""),
                 dateDeliver: "",
                 dateIn: "",
-                progRetiro: progRetiro,
-                progDevolucion: progDevolucion,
-                subject: subject,
+                progRetiro: String(progRetiro || ""),
+                progDevolucion: String(progDevolucion || ""),
+                subject: String(subject || ""),
                 obs: "",
                 obsReturn: "",
                 daysOverdue: 0

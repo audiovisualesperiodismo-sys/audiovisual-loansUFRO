@@ -1,4 +1,4 @@
-const CACHE_NAME = 'avp-ufro-cache-v36';
+const CACHE_NAME = 'avp-ufro-cache-v37';
 const ASSETS = [
   './',
   './index.html',
@@ -33,25 +33,37 @@ self.addEventListener('activate', (e) => {
   self.clients.claim();
 });
 
-// Fetch events
+// Fetch events: Network-First para HTML/JS/CSS (siempre carga la versión más reciente), Cache-First para imágenes
 self.addEventListener('fetch', (e) => {
-  // Solo interceptar peticiones del mismo origen y método GET
   if (e.request.method !== 'GET' || !e.request.url.startsWith(self.location.origin)) {
     return;
   }
-  
+
+  const url = new URL(e.request.url);
+  const isAppShell = e.request.mode === 'navigate' ||
+    url.pathname.endsWith('/') ||
+    url.pathname.endsWith('.html') ||
+    url.pathname.endsWith('.js') ||
+    url.pathname.endsWith('.css');
+
+  if (isAppShell) {
+    e.respondWith(
+      fetch(e.request).then((networkResponse) => {
+        if (networkResponse && networkResponse.status === 200) {
+          const clone = networkResponse.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(e.request, clone));
+        }
+        return networkResponse;
+      }).catch(() => caches.match(e.request))
+    );
+    return;
+  }
+
   e.respondWith(
     caches.match(e.request).then((cachedResponse) => {
       if (cachedResponse) {
-        // Retornar recurso cacheado e intentar actualizar en background (Stale-While-Revalidate)
-        fetch(e.request).then((networkResponse) => {
-          if (networkResponse.status === 200) {
-            caches.open(CACHE_NAME).then((cache) => cache.put(e.request, networkResponse));
-          }
-        }).catch(() => {/* Silenciar fallos de red en background */});
         return cachedResponse;
       }
-      
       return fetch(e.request).then((networkResponse) => {
         if (!networkResponse || networkResponse.status !== 200 || networkResponse.type !== 'basic') {
           return networkResponse;
