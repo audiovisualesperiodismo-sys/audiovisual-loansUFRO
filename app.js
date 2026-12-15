@@ -2,15 +2,28 @@
 // CONFIGURACIÓN Y ESTADO DE LA APLICACIÓN
 // ==========================================
 
+const DEFAULT_FIREBASE_CONFIG = {
+    apiKey: "AIzaSyBVgdTvfTsxQzn91I0NK1aJh6KnFHe-KJM",
+    authDomain: "avp-ufro.firebaseapp.com",
+    projectId: "avp-ufro",
+    storageBucket: "avp-ufro.firebasestorage.app",
+    messagingSenderId: "343848021421",
+    appId: "1:343848021421:web:6247a0392bea3f1a36c524"
+};
+
 const CONFIG = {
     demoMode: false,
-    backendMode: localStorage.getItem('audiolend_backend_mode') || 'sheets',
+    backendMode: localStorage.getItem('audiolend_backend_mode') || 'firebase',
     firebaseConfig: (() => {
         try {
             const raw = localStorage.getItem('audiolend_firebase_config');
-            return raw ? JSON.parse(raw) : null;
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && parsed.projectId) return parsed;
+            }
+            return { ...DEFAULT_FIREBASE_CONFIG };
         } catch (e) {
-            return null;
+            return { ...DEFAULT_FIREBASE_CONFIG };
         }
     })(),
     scriptUrl: localStorage.getItem('audiolend_script_url') || 'https://script.google.com/macros/s/AKfycbywwlkVaHLmOA3c67V3PhPjcIK96a2IYfkFZ1Mgw9HdGRYp3Kj4twWJvoZVBDK7_Fu8/exec',
@@ -277,15 +290,15 @@ document.addEventListener('DOMContentLoaded', () => {
         dom.sheetUrlInput.value = CONFIG.sheetUrl.includes('1_YOUR_SHEET_ID') ? '' : CONFIG.sheetUrl;
     }
     
-    // Forzar sincronización limpia con Google Sheets eliminando caché obsoleta de octubre
-    if (!localStorage.getItem('audiolend_force_sheets_sync_v4')) {
-        localStorage.removeItem('audiolend_offline_cache');
-        localStorage.removeItem('audiolend_firebase_migrated');
-        localStorage.removeItem('audiolend_firebase_migrated_v3');
-        localStorage.removeItem('audiolend_firebase_migrated_v4');
-        localStorage.setItem('audiolend_backend_mode', 'sheets');
-        localStorage.setItem('audiolend_force_sheets_sync_v4', 'true');
-        CONFIG.backendMode = 'sheets';
+    // Migración única a Firebase Firestore por defecto en todos los dispositivos (alumnos, iPad, teléfono y Mac)
+    if (!localStorage.getItem('audiolend_default_firebase_v1')) {
+        localStorage.setItem('audiolend_backend_mode', 'firebase');
+        localStorage.setItem('audiolend_firebase_config', JSON.stringify(DEFAULT_FIREBASE_CONFIG));
+        localStorage.removeItem('audiolend_offline_queue');
+        localStorage.setItem('audiolend_default_firebase_v1', 'true');
+        localStorage.setItem('audiolend_firebase_migrated_v4', 'true');
+        CONFIG.backendMode = 'firebase';
+        CONFIG.firebaseConfig = { ...DEFAULT_FIREBASE_CONFIG };
     }
 
     // Forzar limpieza de base demo antigua para empezar de cero
@@ -314,8 +327,8 @@ document.addEventListener('DOMContentLoaded', () => {
         dom.loanDateOut.max = maxDateStr;
     }
     
-    loadData();
     initEventListeners();
+    loadData();
     setupNetworkListeners();
     startHeartbeat();
     setTimeout(() => checkAndTriggerScheduledBackup(), 5000);
@@ -980,7 +993,8 @@ function applyCancelOptimisticState(loanId) {
     return true;
 }
 
-async function loadData(forceRefresh = false, isUserInitiated = false) {
+let isFetchingSheetsData = false;
+async function loadData(forceRefresh = false, isUserInitiated = false, forceSheetsImport = false) {
     if (CONFIG.demoMode) {
         if (appState.inventory.length === 0) {
             let rawInv = JSON.parse(localStorage.getItem('audiolend_demo_inventory'));
@@ -1055,17 +1069,24 @@ async function loadData(forceRefresh = false, isUserInitiated = false) {
             isFirebaseActive = initFirebaseService();
         }
 
-        // --- 3. Sincronización Backend (Google Sheets como Bóveda de Verdad) ---
-        // Consultar Google Sheets si:
-        // - El modo es Google Sheets
-        // - O Firebase no está activo
-        // - O no se ha completado la migración de datos frescos a Firestore (audiolend_firebase_migrated_v4)
-        // - O el inventario local sigue en 0 (Firestore no sembrado / base nueva)
-        // - O se solicitó refresco forzado
-        const isAlreadyMigrated = localStorage.getItem('audiolend_firebase_migrated_v4') === 'true';
-        const shouldFetchSheets = !isFirebaseActive || !isAlreadyMigrated || appState.inventory.length === 0 || forceRefresh;
+        // --- 3. Sincronización Backend ---
+        // Si Firebase Firestore está activo y conectado, NO consultar Google Sheets ni al cargar ni al pulsar Refrescar
+        // (solo se consulta Sheets si el administrador pulsa explícitamente "Sincronizar Bóveda Sheets hacia Firebase").
+        const shouldFetchSheets = forceSheetsImport || !isFirebaseActive;
+
+        if (isFirebaseActive && forceRefresh && isUserInitiated && !forceSheetsImport) {
+            if (isFirebaseAdminAuthenticated()) {
+                attachAdminFirestoreListeners();
+            }
+            showToast("Conectado en tiempo real con Firebase Firestore.", "success");
+            return;
+        }
 
         if (shouldFetchSheets) {
+            if (isFetchingSheetsData) {
+                console.log("[AVP] Sincronización con Google Sheets ya en curso; evitando petición duplicada.");
+                return;
+            }
             if (!CONFIG.scriptUrl) {
                 if (appState.inventory.length === 0) {
                     showToast("Especifica la URL del Apps Script en el Panel Admin.", "warning");
@@ -1074,6 +1095,7 @@ async function loadData(forceRefresh = false, isUserInitiated = false) {
                 return;
             }
             
+            isFetchingSheetsData = true;
             const queue = getOfflineQueue();
             if (queue.length > 0) {
                 setConnectionState("pending");
@@ -1115,15 +1137,6 @@ async function loadData(forceRefresh = false, isUserInitiated = false) {
                 }
                 
                 saveCurrentStateToOfflineCache();
-                
-                // Si Firebase está configurado, el administrador está autenticado y aún no se ha sincronizado la Bóveda,
-                // sincronizar en segundo plano hacia Firestore.
-                if (CONFIG.firebaseConfig && CONFIG.firebaseConfig.projectId && isFirebaseAdminAuthenticated() && (!isAlreadyMigrated || forceRefresh)) {
-                    console.log("Sincronizando Bóveda de Google Sheets hacia Firebase Firestore en segundo plano...");
-                    setTimeout(() => {
-                        seedCurrentDataToFirebase(true);
-                    }, 600);
-                }
                 
                 if (data.sheetUrl) {
                     CONFIG.sheetUrl = data.sheetUrl;
@@ -1171,6 +1184,8 @@ async function loadData(forceRefresh = false, isUserInitiated = false) {
                 } else {
                     showToast(`Error de conexión con Google Sheets: ${error.message || "Red no disponible"}.`, "danger");
                 }
+            } finally {
+                isFetchingSheetsData = false;
             }
         }
     }
@@ -1808,7 +1823,10 @@ function chunkArray(arr, size) {
 // OPERACIONES TRANSACCIONALES DE PRÉSTAMO EN FIRESTORE
 // ------------------------------------------
 
+let isSubmittingCheckout = false;
 async function executeCheckoutFirebase(loanItems, progRetiro, progDevolucion, subject) {
+    if (isSubmittingCheckout) return;
+    isSubmittingCheckout = true;
     if (dom.btnConfirmLoan) {
         dom.btnConfirmLoan.disabled = true;
         dom.btnConfirmLoan.innerHTML = '<i data-lucide="loader" class="spin"></i> Registrando en tiempo real...';
@@ -1937,6 +1955,7 @@ async function executeCheckoutFirebase(loanItems, progRetiro, progDevolucion, su
         showToast(`Error al procesar solicitud: ${e.message}`, "danger");
         if (dom.btnConfirmLoan) dom.btnConfirmLoan.disabled = false;
     } finally {
+        isSubmittingCheckout = false;
         if (dom.btnConfirmLoan) {
             dom.btnConfirmLoan.innerHTML = '<i data-lucide="send"></i> Enviar Solicitud de Préstamo';
             if (window.lucide) lucide.createIcons();
@@ -2993,7 +3012,7 @@ function initEventListeners() {
     }
 
     if (dom.selectBackendMode) {
-        dom.selectBackendMode.value = CONFIG.backendMode || 'sheets';
+        dom.selectBackendMode.value = CONFIG.backendMode || 'firebase';
         dom.selectBackendMode.addEventListener('change', (e) => {
             const mode = e.target.value;
             CONFIG.backendMode = mode;
@@ -3053,7 +3072,7 @@ function initEventListeners() {
                 return;
             }
             showToast("Descargando datos frescos desde Google Sheets...", "info");
-            await loadData(true, true);
+            await loadData(true, true, true);
             await seedCurrentDataToFirebase(false);
         });
     }
@@ -3738,80 +3757,35 @@ async function processLoanCheckout() {
 }
 
 async function executeCheckoutApi(loanItems, progRetiro, progDevolucion, subject) {
-    // 1. Calcular próximo ID de préstamo localmente de forma determinista
-    let nextIdNumber = 1001;
-    if (appState.loans && appState.loans.length > 0) {
-        appState.loans.forEach(l => {
-            if (l.id) {
-                const num = extractLoanIdNumber(l.id);
-                if (num >= nextIdNumber) nextIdNumber = num + 1;
-            }
-        });
+    if (isSubmittingCheckout) return;
+    if (!CONFIG.scriptUrl) {
+        showToast("No hay servidor configurado para registrar la solicitud.", "danger");
+        return;
     }
-    const loanId = "L-" + nextIdNumber;
+    if (!navigator.onLine) {
+        showToast("Sin conexión a internet. Conéctate a Wi-Fi o datos móviles e intenta enviar nuevamente.", "warning");
+        return;
+    }
+
+    isSubmittingCheckout = true;
+    if (dom.btnConfirmLoan) {
+        dom.btnConfirmLoan.disabled = true;
+        dom.btnConfirmLoan.innerHTML = '<i data-lucide="loader" class="spin"></i> Enviando solicitud...';
+        if (window.lucide) lucide.createIcons();
+    }
+
     const dateStr = getNowFormatted();
     const studentFullName = appState.validatedStudent.name + " " + (appState.validatedStudent.lastname || "");
     const studentEmail = appState.validatedStudent.email;
     const studentRut = appState.validatedStudent.rut;
 
-    // 2. Aplicar cambio optimista inmediato en memoria y caché local (<10ms)
-    loanItems.forEach(loanItem => {
-        appState.loans.push({
-            id: loanId,
-            rut: studentRut,
-            name: studentFullName,
-            email: studentEmail,
-            item: loanItem.name,
-            code: loanItem.code || "Pte. Entrega",
-            dateOut: dateStr,
-            dateDeliver: "",
-            dateIn: "",
-            status: "Solicitado",
-            progRetiro: progRetiro,
-            progDevolucion: progDevolucion,
-            subject: subject,
-            obs: "",
-            obsReturn: "",
-            daysOverdue: 0
-        });
+    // Request ID determinista en ventana de 3 minutos para evitar duplicados aunque haya reintento
+    const sortedNames = loanItems.map(i => (i.name || '').trim().toLowerCase()).sort().join('|');
+    const timeBucket = Math.floor(Date.now() / 180000);
+    const requestId = `req_${cleanRut(studentRut)}_${timeBucket}_${sortedNames.length}_${progRetiro.replace(/\s+/g, '')}`;
 
-        // Descontar stock disponible en memoria
-        const invItem = appState.inventory.find(i => (i.id && i.id === loanItem.itemId) || (i.name && i.name.toLowerCase().trim() === loanItem.name.toLowerCase().trim()));
-        if (invItem && invItem.available > 0) {
-            invItem.available--;
-        }
-    });
-
-    saveCurrentStateToOfflineCache();
-    renderLoansModule();
-    if (appState.isAdminLoggedIn) {
-        updateAdminDashboard();
-        renderAdminLoans(appState.activeAdminLoanFilter);
-    }
-
-    // 3. Respuesta visual inmediata para el estudiante (<50ms, sin bloqueos ni esperas)
-    showToast("¡Solicitud registrada con éxito!", "success");
-    showSuccessModal({
-        id: loanId,
-        student: studentFullName,
-        email: studentEmail,
-        items: loanItems,
-        progRetiro: progRetiro,
-        progDevolucion: progDevolucion
-    });
-    resetCheckoutFlow();
-
-    if (dom.btnConfirmLoan) {
-        dom.btnConfirmLoan.disabled = false;
-        dom.btnConfirmLoan.innerHTML = '<i data-lucide="send"></i> Enviar Solicitud de Préstamo';
-        if (window.lucide) lucide.createIcons();
-    }
-
-    // 4. Sincronización asíncrona en segundo plano con Google Sheets
-    const requestId = 'req_' + Date.now() + '_' + Math.random().toString(36).substr(2, 7);
     const payload = {
         requestId: requestId,
-        loanId: loanId,
         student: { rut: studentRut, name: studentFullName, email: studentEmail },
         items: loanItems,
         timestamp: dateStr,
@@ -3820,26 +3794,85 @@ async function executeCheckoutApi(loanItems, progRetiro, progDevolucion, subject
         subject: subject
     };
 
-    if (CONFIG.scriptUrl) {
-        fetchWithTimeout(`${CONFIG.scriptUrl}?action=createLoan`, {
-            method: 'POST',
-            mode: 'cors',
-            headers: { 'Content-Type': 'text/plain' },
-            body: JSON.stringify(payload)
-        }, 32000).then(res => res.json()).then(data => {
-            if (data.status === "success") {
-                console.log("[AVP] Solicitud confirmada en Google Sheets en segundo plano:", data);
-            } else {
-                console.warn("[AVP] Aviso del servidor en solicitud:", data);
+    try {
+        let data = null;
+        // Hasta 2 intentos automáticos si el servidor responde "Servidor ocupado" (contención de lock en Apps Script)
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const response = await fetchWithTimeout(`${CONFIG.scriptUrl}?action=createLoan`, {
+                method: 'POST',
+                mode: 'cors',
+                headers: { 'Content-Type': 'text/plain' },
+                body: JSON.stringify(payload)
+            }, 30000);
+            data = await response.json();
+            if (data.status === "success") break;
+            if (data.message && data.message.toLowerCase().includes("ocupado") && attempt === 0) {
+                await new Promise(r => setTimeout(r, 1800));
+                continue;
             }
-        }).catch(err => {
-            console.warn("[AVP] Error de red al registrar solicitud, guardando en cola offline:", err);
-            addToOfflineQueue({
-                action: 'createLoan',
-                payload: payload,
-                description: `Solicitud préstamo #${loanId} (${studentFullName})`
+            break;
+        }
+
+        if (!data || data.status !== "success") {
+            throw new Error((data && data.message) ? data.message : "No se pudo confirmar la solicitud en el servidor.");
+        }
+
+        const confirmedLoanId = data.loanId || ("L-" + Date.now().toString().slice(-4));
+
+        // Actualizar estado local con el ID real confirmado por el servidor
+        loanItems.forEach(loanItem => {
+            appState.loans.push({
+                id: confirmedLoanId,
+                rut: studentRut,
+                name: studentFullName,
+                email: studentEmail,
+                item: loanItem.name,
+                code: loanItem.code || "Pte. Entrega",
+                dateOut: dateStr,
+                dateDeliver: "",
+                dateIn: "",
+                status: "Solicitado",
+                progRetiro: progRetiro,
+                progDevolucion: progDevolucion,
+                subject: subject,
+                obs: "",
+                obsReturn: "",
+                daysOverdue: 0
             });
+
+            const invItem = appState.inventory.find(i => (i.id && i.id === loanItem.itemId) || (i.name && i.name.toLowerCase().trim() === loanItem.name.toLowerCase().trim()));
+            if (invItem && invItem.available > 0) {
+                invItem.available--;
+            }
         });
+
+        saveCurrentStateToOfflineCache();
+        renderLoansModule();
+        if (appState.isAdminLoggedIn) {
+            updateAdminDashboard();
+            renderAdminLoans(appState.activeAdminLoanFilter);
+        }
+
+        showToast("¡Solicitud registrada y confirmada con éxito!", "success");
+        showSuccessModal({
+            id: confirmedLoanId,
+            student: studentFullName,
+            email: studentEmail,
+            items: loanItems,
+            progRetiro: progRetiro,
+            progDevolucion: progDevolucion
+        });
+        resetCheckoutFlow();
+    } catch (err) {
+        console.error("[AVP] Error al confirmar solicitud:", err);
+        showToast(`No se pudo enviar la solicitud: ${err.message || "Error de conexión"}. Intenta nuevamente sin cerrar esta pantalla.`, "danger");
+    } finally {
+        isSubmittingCheckout = false;
+        if (dom.btnConfirmLoan) {
+            dom.btnConfirmLoan.disabled = false;
+            dom.btnConfirmLoan.innerHTML = '<i data-lucide="send"></i> Enviar Solicitud de Préstamo';
+            if (window.lucide) lucide.createIcons();
+        }
     }
 }
 

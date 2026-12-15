@@ -81,6 +81,9 @@ function autoUpgradeHeaders(ss) {
   
   const loanSheet = ss.getSheetByName("Préstamos");
   if (loanSheet) {
+    if (loanSheet.getFrozenRows() < 1) {
+      loanSheet.setFrozenRows(1);
+    }
     const values = loanSheet.getDataRange().getValues();
     if (values.length > 0) {
       const currentHeaders = values[0].map(h => h.toString().trim().toLowerCase());
@@ -146,6 +149,18 @@ function autoUpgradeHeaders(ss) {
       }
     }
   }
+
+  // Inmovilizar primera fila en Alumnos e Inventario para proteger cabeceras contra ordenamiento manual accidental
+  if (studentSheet && studentSheet.getFrozenRows() < 1) {
+    studentSheet.setFrozenRows(1);
+  }
+  const invSheetObj = ss.getSheetByName("Inventario");
+  if (invSheetObj && invSheetObj.getFrozenRows() < 1) {
+    invSheetObj.setFrozenRows(1);
+  }
+
+  // Asegurar que la hoja de préstamos esté siempre ordenada por ID en orden ascendente
+  ensureSheetSortedById(ss);
   
   // Ejecutar auto-curación de préstamos con ítems o códigos duplicados espurios y restaurar stock
   healDuplicateLoanRows(ss);
@@ -258,6 +273,56 @@ function healDuplicateLoanRows(ss) {
 
 
 // ==========================================
+// ORDENAMIENTO DETERMINISTA Y PROTECCIÓN DE HOJA
+// ==========================================
+function ensureSheetSortedById(ss) {
+  try {
+    if (!ss) ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (!ss) return;
+    const loanSheet = ss.getSheetByName("Préstamos");
+    if (!loanSheet || loanSheet.getLastRow() <= 2) return;
+    
+    // Inmovilizar primera fila para que las cabeceras nunca se ordenen con los datos
+    if (loanSheet.getFrozenRows() < 1) {
+      loanSheet.setFrozenRows(1);
+    }
+    
+    const headers = loanSheet.getRange(1, 1, 1, Math.max(1, loanSheet.getLastColumn())).getValues()[0].map(normalizeHeader);
+    const { idIdx } = getLoanHeaderIndices(headers);
+    if (idIdx !== -1) {
+      const dataRows = loanSheet.getLastRow() - 1;
+      const dataCols = loanSheet.getLastColumn();
+      // Ordenar por ID en orden ascendente (L-1001 a L-9999)
+      loanSheet.getRange(2, 1, dataRows, dataCols).sort({ column: idIdx + 1, ascending: true });
+      Logger.log("Hoja Préstamos reordenada por ID exitosamente.");
+    }
+  } catch (err) {
+    Logger.log("Aviso al ordenar hoja Préstamos: " + err.toString());
+  }
+}
+
+function onOpen() {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (ss) {
+      ensureSheetSortedById(ss);
+      const ui = SpreadsheetApp.getUi();
+      ui.createMenu('AVP Pañol')
+        .addItem('🔄 Reordenar Préstamos por ID (Cronológico)', 'menuSortLoansById')
+        .addToUi();
+    }
+  } catch (e) {
+    Logger.log("Aviso onOpen: " + e.toString());
+  }
+}
+
+function menuSortLoansById() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  ensureSheetSortedById(ss);
+  SpreadsheetApp.getActiveSpreadsheet().toast('Hoja "Préstamos" reordenada exitosamente por ID.', 'AVP Pañol');
+}
+
+// ==========================================
 // CONTROLADOR DE PETICIONES GET (LECTURA)
 // ==========================================
 function doGet(e) {
@@ -358,6 +423,11 @@ function doGet(e) {
     } 
     else if (action === "recalculateStock") {
       responseData = executeRecalculateStock(ss);
+    }
+    else if (action === "sortSheet") {
+      ensureSheetSortedById(ss);
+      clearInitDataCache();
+      responseData = { status: "success", message: "Hoja 'Préstamos' reordenada exitosamente por ID." };
     }
     else if (action === "backupSnapshot") {
       responseData = executeBackupSnapshot(ss, postData);
@@ -546,6 +616,11 @@ function doPost(e) {
     }
     else if (action === "recalculateStock") {
       responseData = executeRecalculateStock(ss);
+    }
+    else if (action === "sortSheet") {
+      ensureSheetSortedById(ss);
+      clearInitDataCache();
+      responseData = { status: "success", message: "Hoja 'Préstamos' reordenada exitosamente por ID." };
     }
     else if (action === "backupSnapshot") {
       responseData = executeBackupSnapshot(ss, postData);
@@ -1030,38 +1105,49 @@ function executeCreateLoan(ss, payload) {
     const progDevolucion = payload.progDevolucion;
     const subject = payload.subject;
 
-    // Prevención de duplicados si la última fila corresponde exactamente al mismo alumno y solicitud
+    // Prevención de duplicados escaneando las últimas 25 filas (mismo alumno + mismos equipos + misma fecha retiro en estado Solicitado)
     if (loanValues.length > 1 && rutIdx !== -1) {
-      const lastRow = loanValues[loanValues.length - 1];
-      const lastRut = lastRow[rutIdx] ? lastRow[rutIdx].toString().replace(/[^0-9kK]/g, '').toLowerCase() : '';
       const newRut = student && student.rut ? student.rut.replace(/[^0-9kK]/g, '').toLowerCase() : '';
-      const lastProg = progRetiroIdx !== -1 && lastRow[progRetiroIdx] ? lastRow[progRetiroIdx].toString().trim() : '';
       const newProg = progRetiro ? progRetiro.toString().trim() : '';
-      const lastItems = itemIdx !== -1 && lastRow[itemIdx] ? lastRow[itemIdx].toString().trim() : '';
       const newItems = items ? items.map(function(x) { return x.name; }).join("\n").trim() : '';
-      
-      if (lastRut && lastRut === newRut && lastProg === newProg && lastItems === newItems) {
-        const existingLoanId = idIdx !== -1 ? lastRow[idIdx].toString() : "Solicitud registrada";
-        Logger.log("Mitigada inserción duplicada en la misma ventana de tiempo para préstamo: " + existingLoanId);
-        const dupResult = {
-          status: "success",
-          loanId: existingLoanId,
-          message: "Solicitud ya registrada previamente.",
-          duplicated: true
-        };
-        if (requestId) {
-          try { scriptCache.put("avp_req_" + requestId, JSON.stringify(dupResult), 300); } catch(err) {}
+      const startRow = Math.max(1, loanValues.length - 25);
+
+      for (let r = loanValues.length - 1; r >= startRow; r--) {
+        const row = loanValues[r];
+        const rowStatus = statusIdx !== -1 && row[statusIdx] ? row[statusIdx].toString().trim() : '';
+        if (rowStatus && rowStatus !== 'Solicitado') continue;
+        const rowRut = row[rutIdx] ? row[rutIdx].toString().replace(/[^0-9kK]/g, '').toLowerCase() : '';
+        const rowProg = progRetiroIdx !== -1 && row[progRetiroIdx] ? row[progRetiroIdx].toString().trim() : '';
+        const rowItems = itemIdx !== -1 && row[itemIdx] ? row[itemIdx].toString().trim() : '';
+
+        if (newRut && rowRut === newRut && rowProg === newProg && rowItems === newItems) {
+          const existingLoanId = idIdx !== -1 ? row[idIdx].toString() : "Solicitud registrada";
+          Logger.log("Mitigada inserción duplicada (escaneo últimas 25 filas) para préstamo: " + existingLoanId);
+          const dupResult = {
+            status: "success",
+            loanId: existingLoanId,
+            message: "Solicitud ya registrada previamente.",
+            duplicated: true
+          };
+          if (requestId) {
+            try { scriptCache.put("avp_req_" + requestId, JSON.stringify(dupResult), 600); } catch(err) {}
+          }
+          return dupResult;
         }
-        return dupResult;
       }
     }
     
     let nextIdNumber = 1001;
     if (loanValues.length > 1 && idIdx !== -1) {
-      const lastIdVal = loanValues[loanValues.length - 1][idIdx].toString();
-      const numMatch = lastIdVal.match(/\d+/);
-      if (numMatch) {
-        nextIdNumber = parseInt(numMatch[0]) + 1;
+      for (let r = 1; r < loanValues.length; r++) {
+        const val = loanValues[r][idIdx] ? loanValues[r][idIdx].toString() : "";
+        const numMatch = val.match(/\d+/);
+        if (numMatch) {
+          const num = parseInt(numMatch[0], 10);
+          if (!isNaN(num) && num >= nextIdNumber) {
+            nextIdNumber = num + 1;
+          }
+        }
       }
     }
     
@@ -1133,6 +1219,7 @@ function executeCreateLoan(ss, payload) {
     
     loanSheet.appendRow(newRow);
     SpreadsheetApp.flush();
+    ensureSheetSortedById(ss);
     clearInitDataCache();
     
     const successResult = { status: "success", loanId: loanId, message: "Solicitud registrada con éxito." };
@@ -2616,6 +2703,13 @@ function executeBackupSnapshot(ss, payload) {
         });
       });
       
+      // Ordenar préstamos por ID ascendente para garantizar que la planilla de respaldo quede 100% ordenada
+      groupOrder.sort(function(a, b) {
+        var numA = parseInt((a || "").toString().replace(/\D/g, ""), 10) || 0;
+        var numB = parseInt((b || "").toString().replace(/\D/g, ""), 10) || 0;
+        return numA - numB;
+      });
+
       const loanRows = [];
       groupOrder.forEach(id => {
         const g = groups[id];
@@ -2644,6 +2738,8 @@ function executeBackupSnapshot(ss, payload) {
       }
       if (loanRows.length > 0) {
         loanSheet.getRange(2, 1, loanRows.length, loanHeaders.length).setValues(loanRows);
+        SpreadsheetApp.flush();
+        ensureSheetSortedById(ss);
       }
     }
     
