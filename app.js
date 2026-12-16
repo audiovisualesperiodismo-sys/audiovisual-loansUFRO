@@ -1280,10 +1280,10 @@ function updateFirebaseBadge(status, text) {
             text = 'No configurado';
         } else if (firestoreDb && isFirebaseAdminAuthenticated()) {
             status = 'online';
-            text = 'En línea (Tiempo Real · v59)';
+            text = 'En línea (Tiempo Real · v60)';
         } else if (firestoreDb) {
             status = 'online';
-            text = 'En línea (Lectura Pública · v59)';
+            text = 'En línea (Lectura Pública · v60)';
         } else {
             status = 'pending';
             text = 'Conectando...';
@@ -1739,25 +1739,28 @@ async function seedCurrentDataToFirebase(isSilent = false, skipConfirm = false) 
     isSeedingInProgress = true;
     try {
         let totalBatches = 0;
-        
-        // 0. Depurar documentos antiguos de préstamos SOLO si tenemos préstamos reales que subir
-        if (snapshotLoans.length > 0) {
-            try {
-                const oldLoansSnap = await firestoreDb.collection('loans').get();
-                if (!oldLoansSnap.empty) {
-                    const deleteChunks = chunkArray(oldLoansSnap.docs, 300);
-                    for (const chunk of deleteChunks) {
-                        const delBatch = firestoreDb.batch();
-                        chunk.forEach(d => delBatch.delete(d.ref));
-                        await delBatch.commit();
-                    }
+
+        // 0. FUSIÓN NO DESTRUCTIVA: leer los préstamos que ya existen en Firestore para JAMÁS borrarlos
+        const existingFirestoreLoans = [];
+        const existingLoanIds = new Set();
+        let maxLoanNum = 1000;
+        try {
+            const existingLoansSnap = await firestoreDb.collection('loans').get();
+            existingLoansSnap.forEach(d => {
+                const data = d.data();
+                existingFirestoreLoans.push({ docId: d.id, ...data });
+                if (data.id) {
+                    const normId = String(data.id).trim().toUpperCase();
+                    existingLoanIds.add(normId);
+                    const num = extractLoanIdNumber(normId);
+                    if (num > maxLoanNum) maxLoanNum = num;
                 }
-            } catch (delErr) {
-                console.warn("Aviso al depurar préstamos obsoletos de Firestore:", delErr);
-            }
+            });
+        } catch (readErr) {
+            console.warn("Aviso al leer préstamos existentes en Firestore:", readErr);
         }
 
-        // 1. Subir Inventario
+        // 1. Subir Inventario (merge)
         const invChunks = chunkArray(snapshotInventory, 300);
         for (const chunk of invChunks) {
             const batch = firestoreDb.batch();
@@ -1782,13 +1785,13 @@ async function seedCurrentDataToFirebase(isSilent = false, skipConfirm = false) 
             totalBatches++;
         }
 
-        // 2. Subir Alumnos
+        // 2. Subir Alumnos (merge con RUT en minúsculas)
         const studentChunks = chunkArray(snapshotStudents, 300);
         for (const chunk of studentChunks) {
             const batch = firestoreDb.batch();
             chunk.forEach(st => {
-                const cleanRut = (st.rut || '').replace(/[^0-9kK]/g, '').toLowerCase() || 'st_' + Math.random().toString(36).substr(2, 6);
-                const docRef = firestoreDb.collection('students').doc(cleanRut);
+                const cleanRutKey = (st.rut || '').replace(/[^0-9kK]/g, '').toLowerCase() || 'st_' + Math.random().toString(36).substr(2, 6);
+                const docRef = firestoreDb.collection('students').doc(cleanRutKey);
                 batch.set(docRef, {
                     rut: st.rut || "",
                     name: st.name || "",
@@ -1804,8 +1807,16 @@ async function seedCurrentDataToFirebase(isSilent = false, skipConfirm = false) 
             totalBatches++;
         }
 
-        // 3. Subir Préstamos con claves únicas (evita colisión cuando un pedido tiene 2+ unidades del mismo equipo)
-        const loanChunks = chunkArray(snapshotLoans, 300);
+        // 3. Subir SOLO los préstamos de Sheets cuyo ID todavía no existe en Firestore (sin borrar ni duplicar)
+        const missingLoansToUpload = snapshotLoans.filter(l => {
+            const normId = String(l.id || '').trim().toUpperCase();
+            if (!normId) return false;
+            const num = extractLoanIdNumber(normId);
+            if (num > maxLoanNum) maxLoanNum = num;
+            return !existingLoanIds.has(normId);
+        });
+
+        const loanChunks = chunkArray(missingLoansToUpload, 300);
         let globalLoanIdx = 0;
         for (const chunk of loanChunks) {
             const batch = firestoreDb.batch();
@@ -1839,14 +1850,15 @@ async function seedCurrentDataToFirebase(isSilent = false, skipConfirm = false) 
             totalBatches++;
         }
 
-        // 4. Subir Metadatos y Contador Atómico de Préstamos
-        let maxLoanNum = 1000;
-        snapshotLoans.forEach(l => {
-            if (l.id) {
-                const num = extractLoanIdNumber(l.id);
-                if (num > maxLoanNum) maxLoanNum = num;
+        // 4. Subir Metadatos y Contador Atómico de Préstamos (nunca retrocede el contador)
+        let currentCounterNum = 0;
+        try {
+            const cDoc = await firestoreDb.collection('settings').doc('counter').get();
+            if (cDoc.exists && typeof cDoc.data().nextNumber === 'number') {
+                currentCounterNum = cDoc.data().nextNumber;
             }
-        });
+        } catch (ce) {}
+
         await firestoreDb.collection('settings').doc('metadata').set({
             subjects: snapshotSubjects,
             categories: snapshotCategories,
@@ -1855,13 +1867,14 @@ async function seedCurrentDataToFirebase(isSilent = false, skipConfirm = false) 
         }, { merge: true });
 
         await firestoreDb.collection('settings').doc('counter').set({
-            nextNumber: maxLoanNum + 1
+            nextNumber: Math.max(maxLoanNum + 1, currentCounterNum)
         }, { merge: true });
 
-        // Restaurar memoria y renderizar inmediatamente
+        // Combinar memoria (préstamos previos en Firestore + recién importados desde Sheets)
+        const mergedLoans = [...existingFirestoreLoans, ...missingLoansToUpload];
         appState.inventory = snapshotInventory;
         appState.students = snapshotStudents;
-        appState.loans = snapshotLoans;
+        appState.loans = mergedLoans;
         auditAndHealLocalInventory();
         saveCurrentStateToOfflineCache();
 
@@ -1883,9 +1896,9 @@ async function seedCurrentDataToFirebase(isSilent = false, skipConfirm = false) 
         }
 
         if (!isSilent) {
-            showToast(`¡Nube puesta al día! ${snapshotInventory.length} equipos, ${snapshotStudents.length} alumnos y ${snapshotLoans.length} préstamos sincronizados en Firebase.`, "success");
+            showToast(`¡Fusión completa! ${missingLoansToUpload.length} registros nuevos importados desde Sheets (Total en Firebase: ${mergedLoans.length}).`, "success");
         } else {
-            console.log(`Auto-migración completada: ${snapshotLoans.length} préstamos sincronizados en Firebase.`);
+            console.log(`Auto-migración completada: ${mergedLoans.length} registros en Firebase.`);
         }
     } catch (err) {
         console.error("Error al sembrar en Firestore:", err);
@@ -3541,14 +3554,17 @@ function verifyStudent() {
 async function executeVerifyStudentFirebase(formattedRut, cleanSearch) {
     if (dom.btnVerifyStudent) dom.btnVerifyStudent.disabled = true;
     try {
-        const docSnap = await firestoreDb.collection('students').doc(cleanSearch).get();
+        const lowerRut = (cleanSearch || '').toLowerCase();
+        let docSnap = await firestoreDb.collection('students').doc(lowerRut).get();
+        if (!docSnap.exists && cleanSearch !== lowerRut) {
+            docSnap = await firestoreDb.collection('students').doc(cleanSearch).get();
+        }
         if (docSnap.exists) {
             const studentData = docSnap.data();
             processStudentVerificationResult(studentData);
         } else {
-            // Si no existe en Firestore y hay scriptUrl configurada, comprobar respaldo en Sheets solo si no se ha migrado
-            const isMigrated = localStorage.getItem('audiolend_firebase_migrated_v4') === 'true';
-            if (!isMigrated && CONFIG.scriptUrl) {
+            // Si no existe en Firestore y hay scriptUrl configurada, comprobar respaldo en Sheets
+            if (CONFIG.scriptUrl) {
                 executeVerifyStudentApi(formattedRut);
             } else {
                 showToast("Estudiante no registrado en la carrera de Periodismo.", "danger");
@@ -6929,7 +6945,7 @@ async function saveStudentConfig() {
     } else if (CONFIG.backendMode === 'firebase' && firestoreDb) {
         showToast("Registrando estudiante en Firebase...", "info");
         try {
-            const studentId = cleanRut(rut);
+            const studentId = cleanRut(rut).toLowerCase();
             await firestoreDb.collection('students').doc(studentId).set(payload);
             showToast(`Estudiante "${nameFull}" registrado en tiempo real en Firebase.`, "success");
             dom.formAddStudent.reset();

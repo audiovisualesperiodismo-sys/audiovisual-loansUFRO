@@ -1,4 +1,4 @@
-const CACHE_NAME = 'avp-ufro-cache-v39';
+const CACHE_NAME = 'avp-ufro-cache-v40';
 const ASSETS = [
   './',
   './index.html',
