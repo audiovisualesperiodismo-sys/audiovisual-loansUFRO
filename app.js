@@ -11,9 +11,11 @@ const DEFAULT_FIREBASE_CONFIG = {
     appId: "1:343848021421:web:6247a0392bea3f1a36c524"
 };
 
+const DEFAULT_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycby9yUnO4S7n2b80Lm65aKjWV_xe5CZI3Lkq3NkyNrKwi-hJ-rvKfcXfUp5ziVRqOHg4/exec';
+
 const CONFIG = {
     demoMode: false,
-    backendMode: localStorage.getItem('audiolend_backend_mode') || 'firebase',
+    backendMode: localStorage.getItem('audiolend_backend_mode') || 'sheets',
     firebaseConfig: (() => {
         try {
             const raw = localStorage.getItem('audiolend_firebase_config');
@@ -26,7 +28,7 @@ const CONFIG = {
             return { ...DEFAULT_FIREBASE_CONFIG };
         }
     })(),
-    scriptUrl: localStorage.getItem('audiolend_script_url') || 'https://script.google.com/macros/s/AKfycby9yUnO4S7n2b80Lm65aKjWV_xe5CZI3Lkq3NkyNrKwi-hJ-rvKfcXfUp5ziVRqOHg4/exec',
+    scriptUrl: localStorage.getItem('audiolend_script_url') || DEFAULT_SCRIPT_URL,
     sheetUrl: localStorage.getItem('audiolend_sheet_url') || 'https://docs.google.com/spreadsheets/d/1HTRMz15UmVqTHgGkU95OjK7wihZJgEm05G7QfgNqNeg/edit',
     adminPassword: 'adminfelipe',
 };
@@ -291,15 +293,19 @@ document.addEventListener('DOMContentLoaded', () => {
         dom.sheetUrlInput.value = CONFIG.sheetUrl.includes('1_YOUR_SHEET_ID') ? '' : CONFIG.sheetUrl;
     }
     
-    // Migración única a Firebase Firestore por defecto en todos los dispositivos (alumnos, iPad, teléfono y Mac)
-    if (!localStorage.getItem('audiolend_default_firebase_v1')) {
-        localStorage.setItem('audiolend_backend_mode', 'firebase');
-        localStorage.setItem('audiolend_firebase_config', JSON.stringify(DEFAULT_FIREBASE_CONFIG));
+    // Rollback limpio y unificado a Google Sheets en TODOS los dispositivos (alumnos, Mac, iPad y teléfonos)
+    if (!localStorage.getItem('audiolend_rollback_sheets_v1')) {
+        localStorage.setItem('audiolend_backend_mode', 'sheets');
+        localStorage.removeItem('audiolend_offline_cache');
         localStorage.removeItem('audiolend_offline_queue');
-        localStorage.setItem('audiolend_default_firebase_v1', 'true');
-        localStorage.setItem('audiolend_firebase_migrated_v4', 'true');
-        CONFIG.backendMode = 'firebase';
-        CONFIG.firebaseConfig = { ...DEFAULT_FIREBASE_CONFIG };
+        const savedUrl = localStorage.getItem('audiolend_script_url') || '';
+        if (!savedUrl || savedUrl.includes('AKfycbywwlkVaHLmOA')) {
+            localStorage.setItem('audiolend_script_url', DEFAULT_SCRIPT_URL);
+            CONFIG.scriptUrl = DEFAULT_SCRIPT_URL;
+            if (dom.scriptUrlInput) dom.scriptUrlInput.value = DEFAULT_SCRIPT_URL;
+        }
+        localStorage.setItem('audiolend_rollback_sheets_v1', 'true');
+        CONFIG.backendMode = 'sheets';
     }
 
     // Forzar limpieza de base demo antigua para empezar de cero
@@ -1280,10 +1286,10 @@ function updateFirebaseBadge(status, text) {
             text = 'No configurado';
         } else if (firestoreDb && isFirebaseAdminAuthenticated()) {
             status = 'online';
-            text = 'En línea (Tiempo Real · v60)';
+            text = 'En línea (Tiempo Real · v61)';
         } else if (firestoreDb) {
             status = 'online';
-            text = 'En línea (Lectura Pública · v60)';
+            text = 'En línea (Lectura Pública · v61)';
         } else {
             status = 'pending';
             text = 'Conectando...';
@@ -2971,13 +2977,30 @@ function initEventListeners() {
         if (dom.firebaseSettingsEmail) dom.firebaseSettingsEmail.value = savedAdminEmail;
     }
 
+    // Mostrar campo de correo Firebase solo si está en modo Firebase
+    const adminEmailGroup = document.getElementById('admin-email-group');
+    if (adminEmailGroup) {
+        adminEmailGroup.classList.toggle('hidden', CONFIG.backendMode !== 'firebase');
+    }
+
     dom.adminLoginForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         const emailVal = dom.adminEmail ? dom.adminEmail.value.trim() : '';
         const passVal = dom.adminPassword ? dom.adminPassword.value : '';
+
+        // En Modo Google Sheets o Demo: acceso directo inmediato con contraseña de administrador
+        if (CONFIG.demoMode || CONFIG.backendMode !== 'firebase') {
+            if (passVal === CONFIG.adminPassword) {
+                enterAdminDashboard(false);
+            } else {
+                showToast("Contraseña incorrecta", "danger");
+            }
+            return;
+        }
+
         const hasFirebaseConfig = !!(CONFIG.firebaseConfig && CONFIG.firebaseConfig.projectId && typeof firebase !== 'undefined' && typeof firebase.auth === 'function');
 
-        if (!CONFIG.demoMode && hasFirebaseConfig && emailVal) {
+        if (hasFirebaseConfig && emailVal) {
             if (dom.btnAdminLoginSubmit) {
                 dom.btnAdminLoginSubmit.disabled = true;
                 dom.btnAdminLoginSubmit.innerHTML = '<i data-lucide="loader" class="spin"></i> Verificando con Firebase...';
@@ -2999,16 +3022,11 @@ function initEventListeners() {
             return;
         }
 
-        // Respaldo: acceso con clave local (Modo Sheets, Modo Demo, o configuración inicial antes de vincular Firebase Auth)
+        // Respaldo: acceso con clave local
         if (passVal === CONFIG.adminPassword) {
             enterAdminDashboard(false);
-            if (hasFirebaseConfig && CONFIG.backendMode === 'firebase' && !isFirebaseAdminAuthenticated()) {
-                showToast("Ingresaste en modo local. Para escribir en Firebase con reglas permanentes, inicia sesión en Ajustes → Firebase Auth.", "info");
-            }
-        } else if (emailVal && !hasFirebaseConfig) {
-            showToast("Este navegador aún no tiene guardado firebaseConfig. Ingresa primero con tu clave local para configurarlo en Ajustes.", "warning");
         } else {
-            showToast(hasFirebaseConfig ? "Ingresa tu correo y contraseña de administrador Firebase (o tu clave local)." : "Contraseña incorrecta", "danger");
+            showToast("Contraseña incorrecta", "danger");
         }
     });
     
@@ -3112,7 +3130,7 @@ function initEventListeners() {
     }
 
     if (dom.selectBackendMode) {
-        dom.selectBackendMode.value = CONFIG.backendMode || 'firebase';
+        dom.selectBackendMode.value = CONFIG.backendMode || 'sheets';
         dom.selectBackendMode.addEventListener('change', (e) => {
             const mode = e.target.value;
             CONFIG.backendMode = mode;
