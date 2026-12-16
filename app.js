@@ -26,13 +26,14 @@ const CONFIG = {
             return { ...DEFAULT_FIREBASE_CONFIG };
         }
     })(),
-    scriptUrl: localStorage.getItem('audiolend_script_url') || 'https://script.google.com/macros/s/AKfycbywwlkVaHLmOA3c67V3PhPjcIK96a2IYfkFZ1Mgw9HdGRYp3Kj4twWJvoZVBDK7_Fu8/exec',
-    sheetUrl: localStorage.getItem('audiolend_sheet_url') || 'https://docs.google.com/spreadsheets/d/1HTRMz15UmVqTHgGkU95OjK7wihZJgEm05G7QfgNqNeg/edit?pli=1&gid=1451542023#gid=1451542023',
+    scriptUrl: localStorage.getItem('audiolend_script_url') || 'https://script.google.com/macros/s/AKfycby9yUnO4S7n2b80Lm65aKjWV_xe5CZI3Lkq3NkyNrKwi-hJ-rvKfcXfUp5ziVRqOHg4/exec',
+    sheetUrl: localStorage.getItem('audiolend_sheet_url') || 'https://docs.google.com/spreadsheets/d/1HTRMz15UmVqTHgGkU95OjK7wihZJgEm05G7QfgNqNeg/edit',
     adminPassword: 'adminfelipe',
 };
 
 let firestoreDb = null;
 let firebaseAuth = null;
+let firestoreConfigured = false;
 let firestoreUnsubscribers = [];
 let firestoreAdminUnsubscribers = [];
 let firebaseAuthListenerRegistered = false;
@@ -1075,10 +1076,7 @@ async function loadData(forceRefresh = false, isUserInitiated = false, forceShee
         const shouldFetchSheets = forceSheetsImport || !isFirebaseActive;
 
         if (isFirebaseActive && forceRefresh && isUserInitiated && !forceSheetsImport) {
-            if (isFirebaseAdminAuthenticated()) {
-                attachAdminFirestoreListeners();
-            }
-            showToast("Conectado en tiempo real con Firebase Firestore.", "success");
+            await refreshFirestoreFromServer(false);
             return;
         }
 
@@ -1273,6 +1271,24 @@ function setDemoMode(active) {
 
 function updateFirebaseBadge(status, text) {
     if (!dom.firebaseStatusBadge) return;
+    if (!status || !text) {
+        if (CONFIG.backendMode !== 'firebase') {
+            status = 'pending';
+            text = 'Inactivo (Modo Sheets)';
+        } else if (!CONFIG.firebaseConfig || !CONFIG.firebaseConfig.projectId) {
+            status = 'offline';
+            text = 'No configurado';
+        } else if (firestoreDb && isFirebaseAdminAuthenticated()) {
+            status = 'online';
+            text = 'En línea (Tiempo Real · v59)';
+        } else if (firestoreDb) {
+            status = 'online';
+            text = 'En línea (Lectura Pública · v59)';
+        } else {
+            status = 'pending';
+            text = 'Conectando...';
+        }
+    }
     dom.firebaseStatusBadge.className = `firebase-config-badge ${status}`;
     let iconName = 'alert-circle';
     if (status === 'online') iconName = 'check-circle';
@@ -1372,15 +1388,72 @@ function detachAdminFirestoreListeners() {
     firestoreAdminUnsubscribers = [];
 }
 
+async function refreshFirestoreFromServer(silent = true) {
+    if (!firestoreDb || CONFIG.backendMode !== 'firebase' || isSeedingInProgress) return;
+    try {
+        const invSnap = await firestoreDb.collection('inventory').get();
+        if (!invSnap.empty) {
+            const items = [];
+            invSnap.forEach(doc => items.push({ id: doc.id, ...doc.data() }));
+            appState.inventory = groupInventoryItems(items);
+            appState.categories = [...new Set(appState.inventory.map(i => i.category))];
+        }
+
+        if (isFirebaseAdminAuthenticated()) {
+            const [loansSnap, studentsSnap] = await Promise.all([
+                firestoreDb.collection('loans').get(),
+                firestoreDb.collection('students').get()
+            ]);
+
+            const loans = [];
+            loansSnap.forEach(doc => loans.push({ docId: doc.id, ...doc.data() }));
+            appState.loans = loans;
+
+            const students = [];
+            studentsSnap.forEach(doc => students.push({ ...doc.data() }));
+            if (students.length > 0 || !studentsSnap.metadata.fromCache) {
+                appState.students = students;
+            }
+        }
+
+        auditAndHealLocalInventory();
+        saveCurrentStateToOfflineCache();
+        renderLoansModule();
+        renderCategoryDropdown();
+        if (appState.isAdminLoggedIn) {
+            updateAdminDashboard();
+            renderAdminLoanEquipmentFilters();
+            renderAdminLoans(appState.activeAdminLoanFilter);
+            renderAdminStudentsList();
+            if (typeof renderAdminEquipmentStockModule === 'function') {
+                renderAdminEquipmentStockModule();
+            }
+        }
+        updateFirebaseBadge();
+        if (!silent) {
+            showToast(`Datos actualizados desde Firebase (${appState.loans.length} registros).`, "success");
+        }
+    } catch (err) {
+        console.error("Error refrescando desde servidor Firestore:", err);
+        if (!silent) {
+            showToast(`Error al leer Firebase: ${err.message}`, "danger");
+        }
+    }
+}
+
 function attachAdminFirestoreListeners() {
     if (!firestoreDb || CONFIG.backendMode !== 'firebase' || !isFirebaseAdminAuthenticated()) {
         return;
     }
     detachAdminFirestoreListeners();
 
+    // Lectura directa inicial desde el servidor (evita bloqueos de caché vacía en Safari y Chrome)
+    refreshFirestoreFromServer(true);
+
     // Escuchador Admin 1: Préstamos en Tiempo Real (Firestore es la fuente de verdad en modo Firebase)
     const unsubLoans = firestoreDb.collection('loans').onSnapshot(snap => {
         if (CONFIG.backendMode !== 'firebase' || isSeedingInProgress) return;
+        if (snap.empty && snap.metadata.fromCache) return;
         const loans = [];
         snap.forEach(doc => {
             loans.push({ docId: doc.id, ...doc.data() });
@@ -1403,6 +1476,7 @@ function attachAdminFirestoreListeners() {
     // Escuchador Admin 2: Alumnos en Tiempo Real
     const unsubStudents = firestoreDb.collection('students').onSnapshot(snap => {
         if (CONFIG.backendMode !== 'firebase' || isSeedingInProgress) return;
+        if (snap.empty && snap.metadata.fromCache) return;
         const students = [];
         snap.forEach(doc => {
             students.push({ ...doc.data() });
@@ -1468,12 +1542,23 @@ function initFirebaseService() {
         }
         
         firestoreDb = firebase.firestore();
+        if (!firestoreConfigured) {
+            firestoreConfigured = true;
+            try {
+                // Evita bloqueos de WebChannel en Safari y redes universitarias (UFRO Wi-Fi / proxies)
+                firestoreDb.settings({ experimentalAutoDetectLongPolling: true });
+            } catch (settingsErr) {
+                console.warn("Aviso settings Firestore:", settingsErr);
+            }
+        }
+
         if (typeof firebase.auth === 'function') {
             firebaseAuth = firebase.auth();
             if (!firebaseAuthListenerRegistered) {
                 firebaseAuthListenerRegistered = true;
                 firebaseAuth.onAuthStateChanged(user => {
                     updateFirebaseAuthUI(user);
+                    updateFirebaseBadge();
                     if (user) {
                         if (CONFIG.backendMode === 'firebase') {
                             attachAdminFirestoreListeners();
@@ -1488,17 +1573,6 @@ function initFirebaseService() {
             }
             updateFirebaseAuthUI(firebaseAuth.currentUser);
         }
-        
-        // Activar persistencia offline de Firestore
-        try {
-            firestoreDb.enablePersistence({ synchronizeTabs: true }).catch(err => {
-                if (err.code !== 'failed-precondition' && err.code !== 'unimplemented') {
-                    console.warn("Aviso persistencia Firestore:", err.message);
-                }
-            });
-        } catch (persErr) {
-            console.warn("Aviso persistencia:", persErr);
-        }
 
         // Limpiar escuchadores previos
         firestoreUnsubscribers.forEach(fn => { try { fn(); } catch(e){} });
@@ -1508,6 +1582,7 @@ function initFirebaseService() {
         // 1. Escuchar Inventario en Tiempo Real (Público: visible para catálogo de alumnos y admin)
         const unsubInv = firestoreDb.collection('inventory').onSnapshot(snap => {
             if (CONFIG.backendMode !== 'firebase' || isSeedingInProgress) return;
+            if (snap.empty && snap.metadata.fromCache) return;
             const items = [];
             snap.forEach(doc => {
                 const data = doc.data();
@@ -1557,7 +1632,7 @@ function initFirebaseService() {
             attachAdminFirestoreListeners();
         }
 
-        updateFirebaseBadge('online', 'En línea (Tiempo Real)');
+        updateFirebaseBadge();
         setConnectionState('firebase');
         return true;
     } catch (e) {
@@ -1794,7 +1869,7 @@ async function seedCurrentDataToFirebase(isSilent = false, skipConfirm = false) 
         localStorage.setItem('audiolend_backend_mode', 'firebase');
         CONFIG.backendMode = 'firebase';
         if (dom.selectBackendMode) dom.selectBackendMode.value = 'firebase';
-        updateFirebaseBadge('online', 'En línea (Tiempo Real)');
+        updateFirebaseBadge();
         setConnectionState('firebase');
 
         renderLoansModule();
@@ -4717,26 +4792,64 @@ function extractLoanIdNumber(idStr) {
 
 function parseLoanDateToTimestamp(dateStr) {
     if (!dateStr) return 0;
-    const d = parseDateString(dateStr);
-    return d ? d.getTime() : 0;
+    if (typeof dateStr === 'object') {
+        if (dateStr instanceof Date) return isNaN(dateStr.getTime()) ? 0 : dateStr.getTime();
+        if (typeof dateStr.toDate === 'function') {
+            const d = dateStr.toDate();
+            return d && !isNaN(d.getTime()) ? d.getTime() : 0;
+        }
+    }
+
+    const raw = dateStr.toString().trim();
+    if (!raw) return 0;
+
+    // 1. Formato ISO con 'T' (ej: 2026-12-15T14:30:00.000Z)
+    if (/^\d{4}-\d{2}-\d{2}T/.test(raw)) {
+        const isoDate = new Date(raw);
+        if (!isNaN(isoDate.getTime())) return isoDate.getTime();
+    }
+
+    // 2. Formatos DD/MM/YYYY HH:MM:SS, DD-MM-YYYY HH:MM, YYYY-MM-DD HH:MM:SS
+    const match = raw.match(/^(\d{1,4})[\/\-](\d{1,2})[\/\-](\d{1,4})(?:[,\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+    if (match) {
+        let p1 = parseInt(match[1], 10);
+        let p2 = parseInt(match[2], 10);
+        let p3 = parseInt(match[3], 10);
+        const hh = match[4] ? parseInt(match[4], 10) : 0;
+        const mm = match[5] ? parseInt(match[5], 10) : 0;
+        const ss = match[6] ? parseInt(match[6], 10) : 0;
+
+        let year, month, day;
+        if (match[1].length === 4) {
+            // YYYY-MM-DD
+            year = p1; month = p2 - 1; day = p3;
+        } else {
+            // DD/MM/YYYY o DD/MM/YY
+            day = p1; month = p2 - 1; year = p3 < 100 ? (2000 + p3) : p3;
+        }
+        const dt = new Date(year, month, day, hh, mm, ss);
+        if (!isNaN(dt.getTime())) return dt.getTime();
+    }
+
+    const fallback = parseDateString(raw);
+    return fallback ? fallback.getTime() : 0;
 }
 
 function sortLoansChronological(loans, newestFirst = true) {
     if (!Array.isArray(loans)) return [];
     return [...loans].sort((a, b) => {
-        const numA = extractLoanIdNumber(a.id);
-        const numB = extractLoanIdNumber(b.id);
-        
-        // 1. Criterio Maestro: Número de ID (ej: L-1050 > L-1049)
-        if (numA !== numB) {
-            return newestFirst ? (numB - numA) : (numA - numB);
-        }
-        
-        // 2. Criterio de Desempate: Marca de tiempo de registro / salida
-        const timeA = parseLoanDateToTimestamp(a.dateOut || a.progRetiro || a.dateDeliver);
-        const timeB = parseLoanDateToTimestamp(b.dateOut || b.progRetiro || b.dateDeliver);
+        // 1. Criterio Maestro: Fecha y hora exacta de registro (dateOut) — siempre lo más reciente arriba
+        const timeA = parseLoanDateToTimestamp(a.dateOut || a.dateDeliver || a.progRetiro);
+        const timeB = parseLoanDateToTimestamp(b.dateOut || b.dateDeliver || b.progRetiro);
         if (timeA !== timeB) {
             return newestFirst ? (timeB - timeA) : (timeA - timeB);
+        }
+
+        // 2. Criterio de Desempate: Número de ID (ej: L-1130 > L-1129)
+        const numA = extractLoanIdNumber(a.id);
+        const numB = extractLoanIdNumber(b.id);
+        if (numA !== numB) {
+            return newestFirst ? (numB - numA) : (numA - numB);
         }
         
         return 0;
